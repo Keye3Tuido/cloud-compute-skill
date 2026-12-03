@@ -8,3 +8,5 @@ files:
     purpose: "验证候选发现、依赖检查、环境准备与主机登记"
   - name: "test_mcp_server.py"
     purpose: "验证标准 MCP 连接、权限、提交和状态查询"
+  - name: "test_update_skill.py"
+    purpose: "验证现有安装升级、资产和压缩包校验以及旧版本保留"

@@ -35,6 +35,19 @@ python3 -m venv .venv
 
 任务在 `.cloud-compute-results/mcp/` 保留日志、状态及产物。使用同一工作区重新连接后，可以继续按原任务 ID 查询。项目以本地 `stdio` 运行，服务由代理宿主启动，不需要部署网络服务。
 
+## 版本更新
+
+从 `v0.2.0` 起，遵循本项目使用规则的代理会在每个会话首次使用 Skill 时执行更新命令。关闭宿主或无人调用时，需要由宿主安排触发。也可手动运行下列命令。
+
+```sh
+python3 ~/.agents/skills/cloud-compute-skill/update_skill.py check
+python3 ~/.agents/skills/cloud-compute-skill/update_skill.py apply
+```
+
+`check` 查询版本。`apply` 查询后仅在有新版时下载，核对下载地址、SHA-256、包结构和版本，然后原子切换共享链接。旧目录保留，更新结果中的 `previous_path` 指向上一版。算力配置和已有任务仍留在原位置。引用共享路径的 MCP 客户端在重启服务后加载新版。自定义 Skill 目录时，为更新命令加 `--skills-dir`。
+
+`v0.1.0` 的安装包没有更新脚本。首次迁移时，从 GitHub Releases 下载并解压 `v0.2.0` 或后续安装包，在解压目录运行 `python3 update_skill.py apply`。它会识别旧安装并更新原共享入口。Git 工作目录仍可按平常的 Git 流程维护。
+
 ## 接入机器
 
 本机需要 Python 3.9+ 和 OpenSSH。已开机的云实例可通过用户已有的 SSH 配置接入。新端点可将平台提供的主机、用户名、端口和身份文件写入 `~/.ssh/config`。首次连接先核对已知主机指纹并确认 SSH 能免交互登录。脚本沿用本机 SSH 密钥、认证代理及已知主机配置。

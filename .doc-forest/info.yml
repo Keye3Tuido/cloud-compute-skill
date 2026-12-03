@@ -9,6 +9,8 @@ files:
     purpose: "说明代理接入、权限、任务输入与性能校准"
   - name: "SKILL.md"
     purpose: "说明代理如何接入主机、准备环境和执行任务"
+  - name: "VERSION"
+    purpose: "声明发布包与已安装版本"
   - name: "cloud_compute.py"
     purpose: "校验任务清单、估算执行路径并调度独立分片"
     core: true
@@ -31,5 +33,7 @@ files:
     purpose: "声明 MCP 协议依赖"
   - name: "setup.example.json"
     purpose: "展示检查、准备和复检使用的命令格式"
+  - name: "update_skill.py"
+    purpose: "查询正式发布，校验并切换共享版本链接"
 directories:
   - name: "tests"
