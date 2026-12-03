@@ -5,11 +5,61 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-import host_admin
-from cloud_compute import read_profile
+from runtime import host_admin
+from runtime.cloud_compute import read_profile
 
 
 class HostAdminTests(unittest.TestCase):
+    def test_add_uses_fixed_profile_and_rejects_override(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            fixed = home / '.config' / 'cloud-compute-skill' / 'profile.json'
+            alternate = home / 'alternate.json'
+            args = ['add', 'new-box', '--speedup', '2', '--up-mbps', '50', '--down-mbps', '50',
+                    '--price-per-hour', '1']
+            probe = {'ready': True, 'os': 'Linux', 'arch': 'x86_64'}
+            with patch('pathlib.Path.home', return_value=home), \
+                    patch('runtime.host_admin.inspect_host', return_value=probe) as inspect, \
+                    patch('sys.stdout'), patch('sys.stderr'):
+                with self.assertRaises(SystemExit) as result:
+                    host_admin.main([*args, '--config', str(alternate)])
+                self.assertEqual(result.exception.code, 2)
+                inspect.assert_not_called()
+                self.assertFalse(alternate.exists())
+                self.assertEqual(host_admin.main(args), 0)
+            self.assertEqual(json.loads(fixed.read_text())['hosts'][0]['ssh'], 'new-box')
+
+    def test_authorize_copies_selected_key_and_verifies_noninteractive_login(self):
+        with tempfile.TemporaryDirectory() as directory:
+            identity = Path(directory) / 'id_ed25519'
+            identity.touch()
+            public_key = identity.with_suffix('.pub')
+            public_key.touch()
+            failure = subprocess.CompletedProcess([], 255)
+            success = subprocess.CompletedProcess([], 0)
+            with patch('runtime.host_admin.subprocess.run', side_effect=[failure, success, success]) as run:
+                self.assertTrue(host_admin.authorize('new-box', public_key, trust_new_host=True)['ready'])
+            first, copy, verify = (call.args[0] for call in run.call_args_list)
+            self.assertEqual(copy[0], 'ssh-copy-id')
+            self.assertIn(str(public_key), copy)
+            self.assertIn('StrictHostKeyChecking=accept-new', copy)
+            self.assertIn('StrictHostKeyChecking=yes', verify)
+            self.assertIn('BatchMode=yes', verify)
+            self.assertIn('PreferredAuthentications=publickey', verify)
+            self.assertIn(str(identity), verify)
+            self.assertEqual(first, verify)
+
+    def test_authorize_skips_install_when_selected_key_already_works(self):
+        with tempfile.TemporaryDirectory() as directory:
+            identity = Path(directory) / 'id_ed25519'
+            identity.touch()
+            public_key = identity.with_suffix('.pub')
+            public_key.touch()
+            with patch('runtime.host_admin.subprocess.run', return_value=subprocess.CompletedProcess([], 0)) as run:
+                self.assertEqual(host_admin.authorize('new-box', public_key),
+                                 {'host': 'new-box', 'ready': True, 'installation_attempted': False})
+            run.assert_called_once()
+
     def test_discover_candidates_and_separate_registered_hosts(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -25,7 +75,7 @@ class HostAdminTests(unittest.TestCase):
         tools = [*host_admin.RUNNER_COMMANDS, 'uv']
         report_lines = ['Linux', 'x86_64', '1', *['0' if x in ('python3', 'uv') else '1' for x in tools]]
         response = subprocess.CompletedProcess([], 0, '\n'.join(report_lines), '')
-        with patch('host_admin.ssh', return_value=response) as ssh:
+        with patch('runtime.host_admin.ssh', return_value=response) as ssh:
             report = host_admin.inspect_host('new-box', ['uv'])
         self.assertTrue(report['reachable'])
         self.assertFalse(report['ready'])
@@ -36,10 +86,10 @@ class HostAdminTests(unittest.TestCase):
         recipe = {'check': [['uv', '--version']], 'setup': [['sh', '-c', 'install-example']]}
         success = subprocess.CompletedProcess([], 0, '', '')
         failure = subprocess.CompletedProcess([], 127, '', '')
-        with patch('host_admin.ssh', side_effect=[success, success]) as ssh:
+        with patch('runtime.host_admin.ssh', side_effect=[success, success]) as ssh:
             self.assertFalse(host_admin.prepare('new-box', recipe)['setup_attempted'])
             self.assertEqual(ssh.call_count, 2)
-        with patch('host_admin.ssh', side_effect=[success, failure, success, failure]) as ssh:
+        with patch('runtime.host_admin.ssh', side_effect=[success, failure, success, failure]) as ssh:
             result = host_admin.prepare('new-box', recipe)
             self.assertFalse(result['ready'])
             self.assertEqual(result['phase'], 'verify')
@@ -50,12 +100,12 @@ class HostAdminTests(unittest.TestCase):
             profile = Path(directory) / 'profile.json'
             profile.write_text('{"budget":3}')
             estimates = {'speedup': 1.2, 'price_per_hour': 1, 'up_mbps': 50, 'down_mbps': 50}
-            with patch('host_admin.inspect_host', return_value={'ready': False, 'missing': ['python3']}):
+            with patch('runtime.host_admin.inspect_host', return_value={'ready': False, 'missing': ['python3']}):
                 with self.assertRaisesRegex(ValueError, 'python3'):
                     host_admin.enroll(profile, 'new-box', estimates)
             self.assertEqual(json.loads(profile.read_text()), {'budget': 3})
             probe = {'ready': True, 'os': 'Linux', 'arch': 'x86_64'}
-            with patch('host_admin.inspect_host', return_value=probe):
+            with patch('runtime.host_admin.inspect_host', return_value=probe):
                 host_admin.enroll(profile, 'new-box', estimates)
                 with self.assertRaisesRegex(ValueError, 'already'):
                     host_admin.enroll(profile, 'new-box', estimates)

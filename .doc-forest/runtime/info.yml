@@ -1,0 +1,17 @@
+schema_version: "1.0"
+purpose: "实现本机及 SSH 工作流和 MCP 接口"
+contents_summary: "任务选路、容量预留、主机接入、负载采集与后台执行"
+entry: "cloud_compute.py"
+files:
+  - name: "cloud_compute.py"
+    purpose: "校验任务清单，估算符合时限的路径，预留容量并调度独立分片"
+    core: true
+  - name: "host_admin.py"
+    purpose: "发现 SSH 别名，探测环境，执行准备配方并登记主机"
+  - name: "host_probe.py"
+    purpose: "采集本机和远端进程可见的硬件、负载与配额"
+  - name: "mcp_server.py"
+    purpose: "提供计划、主机管理、可恢复的后台提交和结果查询"
+    depends_on:
+      - target: "runtime/cloud_compute.py"
+        reason: "复用主机探测、计划和执行策略"

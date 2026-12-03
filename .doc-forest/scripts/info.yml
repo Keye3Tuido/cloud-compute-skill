@@ -1,0 +1,6 @@
+schema_version: "1.0"
+purpose: "为维护者提供发布安装包的入口"
+contents_summary: "按固定文件清单生成兼容已安装更新器的归档"
+files:
+  - name: "build_release.py"
+    purpose: "将分目录源码与示例归档为兼容既有更新器的 .skill 文件"

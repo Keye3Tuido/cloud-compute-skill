@@ -1,0 +1,10 @@
+schema_version: "1.0"
+purpose: "演示安装后可按实际环境修改的配置格式"
+contents_summary: "标准输入输出 MCP 入口、算力配置和环境准备配方"
+files:
+  - name: "mcp.example.json"
+    purpose: "展示 MCP 客户端的命令、工作区与服务参数"
+  - name: "profile.example.json"
+    purpose: "展示主机能力、网络校准与预算字段"
+  - name: "setup.example.json"
+    purpose: "展示环境检查、准备与复检使用的命令格式"

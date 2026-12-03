@@ -4,8 +4,8 @@
       "command": "/path/to/cloud-compute-skill/.venv/bin/python",
       "args": [
         "/path/to/cloud-compute-skill/mcp_server.py",
-        "--workspace", "/path/to/trusted-project",
-        "--config", "/path/to/profile.json"
+        "--workspace",
+        "/path/to/trusted-project"
       ]
     }
   }

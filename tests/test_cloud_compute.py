@@ -5,6 +5,7 @@ import select
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 CLI = Path(__file__).resolve().parents[1] / 'cloud_compute.py'
@@ -76,7 +77,104 @@ class CloudComputeTests(unittest.TestCase):
         result, directory = self.run_job('--allow-cloud')
         self.assertIn('[demo/a] start a', result.stderr)
         self.assertEqual((directory / 'a/result.txt').read_text(), 'done a')
-        self.assertEqual(list(self.home.iterdir()), [])
+        # The SSH fixture shares HOME with the caller, so its only remnant is local coordination state.
+        self.assertEqual([path.name for path in self.home.iterdir()], ['.local'])
+        self.assertFalse(list((self.home / '.local/state/cloud-compute-skill/reservations/demo').glob('*.lock')))
+
+    def simulate_ssh(self, fault):
+        self.ssh.write_text('#!/bin/sh\nfor arg do host=$command; command=$arg; done\n'
+                            + fault + '\nexec /bin/sh -c "$command"\n')
+
+    def test_default_probe_filters_an_offline_host_before_upload(self):
+        self.simulate_ssh('echo "$command" >> "$HOME/ssh.log"; exit 255')
+        result, directory = self.run_job('--allow-cloud')
+        report = json.loads(result.stdout)
+        self.assertEqual(report['selected']['mode'], 'local')
+        self.assertFalse(report['probe']['machines'][1]['reachable'])
+        self.assertNotIn('mktemp', (self.home / 'ssh.log').read_text())
+        self.assertEqual((directory / 'a/result.txt').read_text(), 'done a')
+
+    def test_upload_timeout_replans_only_work_that_has_not_started(self):
+        self.profile['hosts'][0]['operation_timeout'] = 2
+        self.simulate_ssh('case "$command" in *"tar -xf -"*) exec sleep 5;; esac')
+        result, directory = self.run_job('--allow-cloud')
+        report = json.loads(result.stdout)
+        self.assertEqual(report['selected']['mode'], 'remote')
+        self.assertEqual(report['jobs'][0]['host'], 'local')
+        failure = report['replans'][0]['failures'][0]
+        self.assertEqual((failure['stage'], failure['failure_kind']), ('upload', 'timeout'))
+        self.assertEqual((directory / 'a/result.txt').read_text(), 'done a')
+
+    def test_disconnect_after_launch_does_not_retry_and_keeps_prior_output(self):
+        self.profile['hosts'][0]['slots'] = 1
+        self.job['jobs'].append(self.shard('b', 90))
+        self.job['jobs'].append(self.shard('c', 80))
+        self.simulate_ssh('case "$command" in *"/jobs/b"*"PYTHONUNBUFFERED=1"*) exit 255;; esac')
+        result = self.cli('run', '--allow-cloud')
+        self.assertEqual(result.returncode, 1, result.stderr)
+        report = json.loads(result.stdout)
+        jobs = {item['id']: item for item in report['jobs']}
+        self.assertEqual(jobs['a']['exit_code'], 0)
+        self.assertEqual(jobs['b']['state'], 'unknown')
+        self.assertEqual(jobs['c']['host'], 'local')
+        self.assertTrue((Path(report['directory']) / 'a/result.txt').is_file())
+
+    def test_ssh_connection_timeout_is_reported_in_probe(self):
+        self.simulate_ssh('echo "ssh: connect to host demo port 22: Connection timed out" >&2; exit 255')
+        report = self.plan('--allow-cloud')
+        self.assertEqual(report['probe']['machines'][1]['failure_kind'], 'timeout')
+        self.assertEqual(report['selected']['mode'], 'local')
+
+    def test_unresponsive_command_connection_has_a_deadline(self):
+        self.profile['hosts'][0]['operation_timeout'] = 2
+        self.job['jobs'][0].update(outputs=[], timeout_seconds=1, local_seconds=5)
+        self.simulate_ssh('case "$command" in *"PYTHONUNBUFFERED=1"*) exec sleep 25;; esac')
+        result = self.cli('run', '--allow-cloud')
+        self.assertEqual(result.returncode, 1, result.stderr)
+        status = json.loads(result.stdout)['jobs'][0]
+        self.assertEqual((status['state'], status['stage'], status['failure_kind']),
+                         ('unknown', 'command', 'timeout'))
+
+    def test_failed_download_reports_known_exit_without_rerunning(self):
+        self.simulate_ssh('case "$command" in *"Missing or unsafe output"*) exit 255;; esac')
+        result = self.cli('run', '--allow-cloud')
+        self.assertEqual(result.returncode, 1, result.stderr)
+        report = json.loads(result.stdout)
+        status = report['jobs'][0]
+        self.assertEqual((status['state'], status['exit_code'], status['stage']),
+                         ('result_unavailable', 0, 'download'))
+        self.assertTrue((Path(status['remote_workspace']) / 'result.txt').is_file())
+        self.assertFalse((Path(report['directory']) / 'a').exists())
+        self.assertEqual(report['replans'], [])
+
+    def test_script_exit_255_is_not_reported_as_an_ssh_disconnect(self):
+        self.job['jobs'][0].update(argv=['python3', '-c', 'raise SystemExit(255)'], outputs=[])
+        result = self.cli('run', '--allow-cloud')
+        self.assertEqual(result.returncode, 1, result.stderr)
+        status = json.loads(result.stdout)['jobs'][0]
+        self.assertEqual((status['state'], status['exit_code'], status['failure_kind']),
+                         ('failed', 255, 'script_exit'))
+
+    def test_cloud_required_work_reports_offline_host_without_running_locally(self):
+        self.job['requires'] = ['cuda']
+        self.profile['hosts'][0]['tags'] = ['cuda']
+        self.simulate_ssh('exit 255')
+        result = self.cli('run', '--allow-cloud')
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn('demo (ssh_unavailable)', result.stderr)
+        self.assertFalse((self.root / '.cloud-compute-results').exists())
+
+    def test_forty_minute_job_uses_end_to_end_estimate_and_saving_target(self):
+        shard = self.job['jobs'][0]
+        shard.update(local_seconds=2400, output_mb=300)
+        self.profile['hosts'][0].update(speedup=10, down_mbps=16, operation_timeout=600)
+        self.profile['min_saving'] = 0.8
+        self.assertEqual(self.plan('--allow-cloud')['selected']['mode'], 'remote')
+        self.profile['hosts'][0]['down_mbps'] = 6
+        self.assertEqual(self.plan('--allow-cloud')['selected']['mode'], 'local')
+        self.profile['min_saving'] = 0.2
+        self.profile['hosts'][0]['operation_timeout'] = 300
+        self.assertEqual(self.plan('--allow-cloud')['selected']['mode'], 'local')
 
     def test_slow_upload_or_budget_keeps_local(self):
         self.profile['hosts'][0]['up_mbps'] = 0.001
@@ -138,7 +236,7 @@ class CloudComputeTests(unittest.TestCase):
                 'print("remote progress", flush=True)\n'
                 'while not Path(sys.argv[1]).is_file(): time.sleep(0.03)\n')
         self.job['jobs'][0].update(argv=['python3', '-c', code, str(signal_file)],
-                                   outputs=[], timeout_seconds=8)
+                                   outputs=[], timeout_seconds=8, local_seconds=60)
         argv, options = self.invocation('run', '--allow-cloud')
         with subprocess.Popen(argv, **options, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as runner:
             try:
@@ -156,10 +254,86 @@ class CloudComputeTests(unittest.TestCase):
 
     def test_command_timeout_receives_failed_status(self):
         self.job['jobs'][0].update(argv=['python3', '-c', 'import time; time.sleep(10)'],
-                                   outputs=[], timeout_seconds=1)
+                                   outputs=[], timeout_seconds=1, local_seconds=5)
         result = self.cli('run', '--allow-cloud')
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertEqual(json.loads(result.stdout)['jobs'][0]['exit_code'], 124)
+
+    def test_command_deadline_rejects_infeasible_route_and_can_override_saving_threshold(self):
+        self.job['jobs'][0]['timeout_seconds'] = 12
+        self.assertNotEqual(self.cli('plan').returncode, 0)
+        self.profile['min_saving'] = .99
+        self.assertEqual(self.plan('--allow-cloud')['selected']['mode'], 'remote')
+
+    def test_rolling_route_uses_fixed_assignments_if_a_host_cannot_run_all_shards(self):
+        from runtime.cloud_compute import LOCAL, read_job, read_profile, schedule
+        self.job['jobs'].append(self.shard('b', seconds=100))
+        self.job['jobs'][0]['timeout_seconds'] = 12
+        self.profile['hosts'][0].update(slots=1)
+        self.invocation('plan')
+        _, job = read_job(self.root / 'job.json')
+        _, hosts, *_ = read_profile(self.root / 'profile.json', True)
+        hosts[0]['setup_seconds'] = 105
+        route = schedule(job, [{**LOCAL, 'slots': 1}, *hosts], 'rolling')
+        self.assertEqual(route['dispatch'], 'fixed')
+        assignments = {lane['host']['ssh']: [shard['id'] for shard in lane['jobs']] for lane in route['lanes']}
+        self.assertEqual(assignments, {'local': ['b'], 'demo': ['a']})
+
+    def test_concurrent_run_reserves_slot_before_upload_and_releases_it(self):
+        self.profile['hosts'][0]['slots'] = 1
+        held, release = self.root / 'held', self.root / 'release'
+        self.simulate_ssh(f'''case "$command" in
+            *mktemp*) touch '{held}'; while [ ! -f '{release}' ]; do sleep .05; done ;;
+        esac''')
+        argv, options = self.invocation('run', '--allow-cloud')
+        with subprocess.Popen(argv, **options, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as first:
+            try:
+                for _ in range(100):
+                    if held.exists() or first.poll() is not None:
+                        break
+                    time.sleep(.05)
+                self.assertTrue(held.exists())
+                second = self.plan('--allow-cloud')
+                self.assertEqual(second['selected']['mode'], 'local')
+                ran = self.cli('run', '--allow-cloud')
+                self.assertEqual(ran.returncode, 0, ran.stderr)
+                self.assertEqual(json.loads(ran.stdout)['jobs'][0]['host'], 'local')
+            finally:
+                release.touch()
+                first.communicate(timeout=10)
+            self.assertEqual(first.returncode, 0)
+        self.assertEqual(self.plan('--allow-cloud')['selected']['mode'], 'remote')
+
+    def test_unknown_rate_obeys_configured_budget(self):
+        self.profile['hosts'][0]['price_per_hour'] = None
+        self.assertEqual(self.plan('--allow-cloud')['selected']['mode'], 'local')
+        self.profile['budget'] = None
+        route = self.plan('--allow-cloud')['selected']
+        self.assertEqual(route['mode'], 'remote')
+        self.assertIsNone(route['estimated_cost'])
+
+    def test_availability_reports_only_first_check_or_change(self):
+        from runtime.cloud_compute import check_availability
+        state = self.root / 'state'
+        profile = self.root / 'availability-fixture.json'
+        profile.write_text('{}')
+        def check(**kwargs):
+            return check_availability(profile, state_dir=state, **kwargs)
+        self.assertTrue(check()['first_check'])
+        self.assertIsNone(check()['notice'])
+        self.assertTrue(check(first_check=True)['first_check'])
+        profile.write_text(json.dumps(self.profile))
+        from unittest.mock import patch
+        def available(reachable):
+            return {'machines': [{'host': 'demo', 'reachable': reachable}]}
+        with patch('runtime.cloud_compute.probe_hosts', side_effect=[available(True), available(True), available(False)]):
+            added = check()
+            self.assertTrue(added['config_changed'])
+            self.assertEqual(added['available'], ['demo'])
+            self.assertIsNone(check()['notice'])
+            offline = check()
+            self.assertTrue(offline['status_changed'])
+            self.assertEqual(offline['unavailable'], ['demo'])
 
     def test_probe_compares_local_and_multiple_remote_hosts(self):
         spare = {**self.profile['hosts'][0], 'ssh': 'spare'}
@@ -182,6 +356,61 @@ class CloudComputeTests(unittest.TestCase):
         self.assertFalse(machines['offline']['reachable'])
         filtered = self.plan('--allow-cloud', '--check-hosts')
         self.assertFalse(any(lane['host'] == 'offline' for route in filtered['candidates'] for lane in route['lanes']))
+
+    def test_live_capacity_keeps_busy_workers_out_of_plan(self):
+        from unittest.mock import patch
+        from runtime.cloud_compute import build_plan
+
+        fixture = self.profile['hosts'][0]
+        self.profile['hosts'] = [{**fixture, 'ssh': name, 'slots': 3, 'tags': ['cuda']}
+                                 for name in ('busy', 'partial', 'memory', 'gpu', 'cpu')]
+        self.job['requires'] = ['cuda']
+        self.invocation('plan')
+        idle_gpu = {'vram_mib': 24000, 'vram_used_mib': 10, 'utilization_percent': 0}
+        idle = {'reachable': True, 'gpus': [idle_gpu, idle_gpu], 'running_jobs': 0}
+        machines = [{'host': name, **idle, **observation} for name, observation in {
+            'busy': {'running_jobs': 3},
+            'partial': {},
+            'memory': {'memory_available_bytes': 64 << 20, 'memory_limit_bytes': 8 << 30},
+            'gpu': {'gpus': [{**idle_gpu, 'utilization_percent': 98}]},
+            'cpu': {'cpu_utilization_percent': 99},
+        }.items()]
+        with patch('runtime.cloud_compute.probe_hosts', return_value={'machines': machines}):
+            _, _, _, report = build_plan(self.root / 'job.json', self.root / 'profile.json', True)
+        capacity = {item['host']: item['available_slots'] for item in report['probe']['machines']}
+        self.assertEqual(capacity, {'busy': 0, 'partial': 2, 'memory': 0, 'gpu': 0, 'cpu': 0})
+        self.assertEqual({lane['host'] for route in report['candidates'] for lane in route['lanes']}, {'partial'})
+
+    def test_auto_parallelism_accounts_for_current_occupancy_and_job_resources(self):
+        from unittest.mock import patch
+        from runtime.cloud_compute import build_plan
+
+        fixture = self.profile['hosts'][0]
+        fixture.pop('slots')
+        fixture['tags'] = ['cuda']
+        self.job['requires'] = ['cuda']
+        self.job['jobs'] = [self.shard(name) for name in 'abcd']
+        hardware = {'host': 'demo', 'reachable': True, 'running_jobs': 1, 'visible_cpus': 16,
+                    'cpu_utilization_percent': 3, 'memory_available_bytes': 48 << 30,
+                    'gpus': [{'vram_mib': 24576, 'vram_used_mib': 500, 'utilization_percent': 1}]}
+
+        def capacity():
+            self.invocation('plan')
+            with patch('runtime.cloud_compute.probe_hosts', return_value={'machines': [dict(hardware)]}):
+                return build_plan(self.root / 'job.json', self.root / 'profile.json', True)[3]
+
+        report = capacity()
+        self.assertEqual(report['probe']['machines'][0]['available_slots'], 1)
+        hardware['running_jobs'] = 0
+        self.assertEqual(len(capacity()['selected']['lanes']), 2)
+        self.job['resources'] = {'gpu_memory_mib': 14000}
+        self.assertEqual(len(capacity()['selected']['lanes']), 1)
+        self.job['resources'] = {'cpu_cores': 9}
+        self.assertEqual(len(capacity()['selected']['lanes']), 1)
+        fixture['slots'] = 1
+        hardware['running_jobs'] = 1
+        with self.assertRaisesRegex(ValueError, 'Concurrency limit reached: demo'):
+            capacity()
 
     def test_similar_machines_share_pending_work_without_duplicates(self):
         self.profile['dynamic'] = True

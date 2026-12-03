@@ -10,8 +10,12 @@ import shlex
 import subprocess
 import tempfile
 
-from cloud_compute import ID, read_profile, ssh, strings
-import host_probe
+if __package__:
+    from .cloud_compute import ID, read_profile, ssh, strings
+    from . import host_probe
+else:
+    from cloud_compute import ID, read_profile, ssh, strings
+    import host_probe
 
 
 RUNNER_COMMANDS = ('python3', 'tar', 'mktemp', 'mkdir', 'cp', 'env', 'rm', 'sh')
@@ -21,7 +25,7 @@ METRICS = {'speedup', 'price_per_hour', 'up_mbps', 'down_mbps', 'slots', 'tags',
            'up_price_per_gb', 'down_price_per_gb', 'fixed_cost', 'compress'}
 
 
-def profile_path(config):
+def profile_path(config=None):
     return (config or Path.home() / '.config' / 'cloud-compute-skill' / 'profile.json').expanduser().resolve()
 
 
@@ -74,6 +78,31 @@ def remote(name, command, timeout=20):
     return ssh({'ssh': alias(name), 'operation_timeout': timeout}, command,
                capture_output=True, text=True, errors='replace')
 
+
+
+def authorize(name, public_key=None, *, trust_new_host=False):
+    """Install one public key through OpenSSH and verify it without a password prompt."""
+    name = alias(name)
+    public_key = (public_key or Path.home() / '.ssh' / 'id_ed25519.pub').expanduser().absolute()
+    identity = public_key.with_suffix('')
+    if public_key.suffix != '.pub' or not public_key.is_file() or not identity.is_file():
+        raise ValueError('Provide a .pub file with its matching private key on this computer')
+    options = ['-o', 'ConnectTimeout=8', '-o', 'ControlPath=none']
+    verify = ['ssh', '-T', *options, '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes',
+              '-o', 'PreferredAuthentications=publickey', '-o', 'IdentitiesOnly=yes',
+              '-i', str(identity), '--', name, 'true']
+
+    def works():
+        return subprocess.run(verify, stdin=subprocess.DEVNULL, capture_output=True, timeout=20).returncode == 0
+
+    if works():
+        return {'host': name, 'ready': True, 'installation_attempted': False}
+    trust = 'accept-new' if trust_new_host else 'ask'
+    install = ['ssh-copy-id', '-i', str(public_key), *options, '-o', f'StrictHostKeyChecking={trust}',
+               '-o', 'NumberOfPasswordPrompts=1', name]
+    if subprocess.run(install, timeout=180).returncode:
+        return {'host': name, 'ready': False, 'installation_attempted': True, 'phase': 'install'}
+    return {'host': name, 'ready': works(), 'installation_attempted': True, 'phase': 'verify'}
 
 def inspect_host(name, required=(), work_root=None):
     commands = list(dict.fromkeys([*RUNNER_COMMANDS, *required]))
@@ -162,7 +191,7 @@ def enroll(profile, name, estimates):
     alias(name)
     if set(estimates) - METRICS:
         raise ValueError('Unexpected worker profile fields')
-    for key in ('speedup', 'price_per_hour', 'up_mbps', 'down_mbps'):
+    for key in ('speedup', 'up_mbps', 'down_mbps'):
         if key not in estimates:
             raise ValueError(f'Provide an estimate for {key}')
     probe = inspect_host(name, work_root=estimates.get('work_root'))
@@ -170,7 +199,7 @@ def enroll(profile, name, estimates):
         detail = probe.get('error') or ', '.join(probe.get('missing', [])) or 'work directory is not writable'
         raise ValueError(f'Worker is not ready: {detail}')
     tags = strings(estimates.get('tags', []), 'tags')
-    host = {**estimates, 'ssh': name, 'slots': estimates.get('slots', 1),
+    host = {**estimates, 'ssh': name,
             'tags': list(dict.fromkeys((probe['os'].lower(), probe['arch'], *tags)))}
     profile.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     with profile.with_name(f'.{profile.name}.lock').open('a') as lock:
@@ -196,19 +225,23 @@ def enroll(profile, name, estimates):
 def main(argv):
     parser = argparse.ArgumentParser(prog='cloud-compute-skill hosts', description=__doc__)
     actions = parser.add_subparsers(dest='action', required=True)
-    commands = {name: actions.add_parser(name) for name in ('list', 'inspect', 'prepare', 'add')}
+    commands = {name: actions.add_parser(name) for name in ('list', 'inspect', 'prepare', 'authorize', 'add')}
     for name, command in commands.items():
-        if name != 'prepare':
+        if name in ('list', 'inspect'):
             command.add_argument('--config', type=Path, help='Worker profile in JSON')
         if name != 'list':
             command.add_argument('host')
     commands['inspect'].add_argument('--require', action='append', default=[], metavar='TOOL')
     commands['inspect'].add_argument('--work-root')
     commands['prepare'].add_argument('recipe', type=Path)
+    commands['authorize'].add_argument('--public-key', type=Path)
+    commands['authorize'].add_argument('--trust-new-host', action='store_true',
+                                       help='Accept the initial server host key without a prompt')
     add = commands['add']
-    for key in ('speedup', 'up-mbps', 'down-mbps', 'price-per-hour'):
+    for key in ('speedup', 'up-mbps', 'down-mbps'):
         add.add_argument('--' + key, type=float, required=True)
-    add.add_argument('--slots', type=int, default=1)
+    add.add_argument('--price-per-hour', type=float, help='Leave unset when the hourly rate is unknown')
+    add.add_argument('--slots', type=int, help='Optional concurrency ceiling')
     add.add_argument('--tag', action='append', default=[], dest='tags')
     add.add_argument('--work-root')
     args = parser.parse_args(argv)
@@ -220,8 +253,10 @@ def main(argv):
         result = inspect_host(args.host, args.require, args.work_root or work_root)
     elif args.action == 'prepare':
         result = prepare(args.host, json.loads(args.recipe.read_text()))
+    elif args.action == 'authorize':
+        result = authorize(args.host, args.public_key, trust_new_host=args.trust_new_host)
     else:
-        estimates = {key: value for key, value in vars(args).items() if key in METRICS}
-        result = enroll(profile_path(args.config), args.host, estimates)
+        estimates = {key: value for key, value in vars(args).items() if key in METRICS and value is not None}
+        result = enroll(profile_path(), args.host, estimates)
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0 if result.get('ready', True) else 1

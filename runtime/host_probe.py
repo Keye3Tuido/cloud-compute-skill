@@ -1,0 +1,196 @@
+"""Collect current host capacity without starting workloads."""
+
+import json
+import os
+from pathlib import Path
+import platform
+import subprocess
+import time
+
+
+WORKER_MARKER = "cloud-compute-skill-worker"
+
+
+def command(*argv, fallback=""):
+    try:
+        return subprocess.run(argv, capture_output=True, text=True, check=True, timeout=5).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return fallback
+
+
+def read(path):
+    try:
+        return path.read_text().strip()
+    except OSError:
+        return ''
+
+
+def positive_integer(value):
+    return int(value) if value.isdigit() and int(value) > 0 else None
+
+
+def linux_limits():
+    """Find the effective limits and the CPU quota's accounting scope."""
+    cgroups = Path('/sys/fs/cgroup')
+    membership = read(Path('/proc/self/cgroup')).splitlines()
+    relative = next((line[3:].lstrip('/') for line in membership if line.startswith('0::')), '')
+    group = cgroups / relative
+    quota = []
+    memory = []
+    for scope in (group, *group.parents):
+        if scope != cgroups and cgroups not in scope.parents:
+            break
+        limit = read(scope / 'cpu.max').split()
+        if len(limit) == 2 and all(positive_integer(item) for item in limit):
+            quota.append((int(limit[0]) / int(limit[1]), scope / 'cpu.stat'))
+        limit = positive_integer(read(scope / 'memory.max'))
+        if limit and limit < 2**60:
+            memory.append((limit, scope / 'memory.current'))
+    for line in membership:
+        fields = line.split(':', 2)
+        if len(fields) != 3:
+            continue
+        _, controllers, relative = fields
+        for controller in controllers.split(','):
+            for mount in (cgroups / controller, cgroups / controllers):
+                scope = mount / relative.lstrip('/')
+                if controller == 'cpu':
+                    limit = positive_integer(read(scope / 'cpu.cfs_quota_us') or read(mount / 'cpu.cfs_quota_us'))
+                    period = positive_integer(read(scope / 'cpu.cfs_period_us') or read(mount / 'cpu.cfs_period_us'))
+                    if limit and period:
+                        for accounting in (scope, mount, cgroups / 'cpuacct' / relative.lstrip('/'),
+                                           cgroups / 'cpuacct'):
+                            usage = accounting / 'cpuacct.usage'
+                            if usage.is_file():
+                                quota.append((limit / period, usage))
+                                break
+                        else:
+                            quota.append((limit / period, None))
+                if controller == 'memory':
+                    limit = positive_integer(read(scope / 'memory.limit_in_bytes') or read(mount / 'memory.limit_in_bytes'))
+                    if limit and limit < 2**60:
+                        parent = scope if (scope / 'memory.limit_in_bytes').is_file() else mount
+                        memory.append((limit, parent / 'memory.usage_in_bytes'))
+    cpu = min(quota, default=(None, None), key=lambda item: item[0])
+    return cpu, memory
+
+
+def linux_cpu_sample(usage_file, affinity):
+    if usage_file:
+        usage = read(usage_file)
+        if usage_file.name == 'cpuacct.usage' and usage.isdigit():
+            return time.monotonic(), int(usage) / 1e9
+        for row in usage.splitlines():
+            key, _, value = row.partition(' ')
+            if key == 'usage_usec' and value.isdigit():
+                return time.monotonic(), int(value) / 1e6
+    elif affinity:
+        total = busy = 0
+        for row in read(Path('/proc/stat')).splitlines():
+            fields = row.split()
+            if not fields or fields[0] not in affinity or len(fields) < 9:
+                continue
+            ticks = [int(value) for value in fields[1:9]]
+            total += sum(ticks)
+            busy += sum(ticks) - ticks[3] - ticks[4]  # idle and I/O wait
+        return total, busy
+    return None
+
+
+def running_workers():
+    marker = WORKER_MARKER.encode()
+    jobs = 0
+    reservations = []
+    for path in Path('/proc').glob('[0-9]*/cmdline'):
+        try:
+            argv = path.read_bytes().rstrip(b'\0').split(b'\0')
+        except OSError:
+            continue
+        if len(argv) in (8, 9) and argv[1:3] == [b'-u', b'-c'] and argv[-1] == marker:
+            jobs += 1
+            if len(argv) == 9:
+                reservations.append(argv[-2].decode('ascii', errors='replace'))
+    return jobs, reservations
+
+
+def collect():
+    system = platform.system()
+    logical = os.cpu_count()
+    affinity = os.sched_getaffinity(0) if hasattr(os, 'sched_getaffinity') else None
+    visible = len(affinity) if affinity is not None else logical
+    cpu = platform.processor() or platform.machine()
+    memory = memory_available = memory_limit = cpu_usage = quota = running_jobs = None
+    gpu_processes = None
+    reservations = []
+    gpu = []
+    if system == 'Linux':
+        (quota, usage_file), memory_limits = linux_limits()
+        if quota is not None and visible is not None and quota >= visible:
+            usage_file = None
+        cpu_labels = {f'cpu{index}' for index in affinity} if affinity else {'cpu'}
+        first = linux_cpu_sample(usage_file, cpu_labels)
+        started = time.monotonic()
+        info = read(Path('/proc/cpuinfo')).splitlines()
+        cpu = next((line.partition(':')[2].strip() for line in info if line.startswith('model name')), cpu)
+        for line in read(Path('/proc/meminfo')).splitlines():
+            if line.startswith('MemTotal:'):
+                memory = int(line.split()[1]) * 1024
+            if line.startswith('MemAvailable:'):
+                memory_available = int(line.split()[1]) * 1024
+        memory_limit = min((limit for limit, _ in memory_limits), default=None)
+        for limit, usage_path in memory_limits:
+            used = read(usage_path)
+            if used.isdigit():
+                free = max(0, limit - int(used))
+                memory_available = free if memory_available is None else min(free, memory_available)
+        running_jobs, reservations = running_workers()
+        time.sleep(max(0, 0.10 - (time.monotonic() - started)))
+        last = linux_cpu_sample(usage_file, cpu_labels)
+        if first and last and last[0] > first[0]:
+            capacity = (last[0] - first[0]) * (quota if usage_file else 1)
+            cpu_usage = round(max(0, min(100, 100 * (last[1] - first[1]) / capacity)), 1)
+    if system == 'Darwin':
+        cpu = command('sysctl', '-n', 'machdep.cpu.brand_string') or cpu
+        memory = positive_integer(command('sysctl', '-n', 'hw.memsize'))
+        displays = command('system_profiler', 'SPDisplaysDataType', '-json')
+        try:
+            for item in json.loads(displays).get('SPDisplaysDataType', []):
+                gpu.append({'name': item.get('sppci_model') or item.get('_name'),
+                            'cores': item.get('sppci_cores')})
+        except ValueError:
+            pass
+    output = command('nvidia-smi', '--query-gpu=name,memory.total,memory.used,utilization.gpu',
+                     '--format=csv,noheader,nounits')
+    for line in output.splitlines():
+        items = [part.strip() for part in line.split(',')]
+        if len(items) == 4:
+            name, vram, used, load = items
+            gpu.append({'name': name, 'vram_mib': positive_integer(vram),
+                        'vram_used_mib': int(used) if used.isdigit() else None,
+                        'utilization_percent': int(load) if load.isdigit() else None})
+    if output:
+        pids = command('nvidia-smi', '--query-compute-apps=pid', '--format=csv,noheader,nounits',
+                       fallback=None)
+        if pids is not None:
+            gpu_processes = len({row.strip() for row in pids.splitlines() if row.strip().isdigit()})
+    if system == 'Linux':
+        for device in Path('/sys/class/drm').glob('card[0-9]*/device'):
+            busy = read(device / 'gpu_busy_percent')
+            total = positive_integer(read(device / 'mem_info_vram_total'))
+            used = read(device / 'mem_info_vram_used')
+            if total:
+                gpu.append({'name': read(device / 'product_name') or device.parent.name,
+                            'vram_mib': total >> 20,
+                            'vram_used_mib': int(used) >> 20 if used.isdigit() else None,
+                            'utilization_percent': int(busy) if busy.isdigit() else None})
+    return {'os': system, 'arch': platform.machine(), 'cpu': cpu, 'logical_cpus': logical,
+            'visible_cpus': visible, 'cpu_quota': quota, 'cpu_utilization_percent': cpu_usage,
+            'memory_bytes': memory, 'memory_limit_bytes': memory_limit,
+            'memory_available_bytes': memory_available, 'gpus': gpu,
+            'running_jobs': running_jobs, 'active_reservations': reservations,
+            'gpu_compute_processes': gpu_processes,
+            'load_1m': os.getloadavg()[0] if hasattr(os, 'getloadavg') else None}
+
+
+if __name__ == '__main__':
+    print(json.dumps(collect()))

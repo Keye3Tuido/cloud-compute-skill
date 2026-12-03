@@ -7,7 +7,6 @@
   "hosts": [
     {
       "ssh": "my-compute",
-      "slots": 4,
       "tags": ["linux", "x86_64"],
       "speedup": 2.5,
       "up_mbps": 80,
