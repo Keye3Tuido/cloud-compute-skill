@@ -1,0 +1,25 @@
+{
+  "local_slots": 4,
+  "local_tags": ["macos", "arm64"],
+  "budget": 2,
+  "min_saving": 0.2,
+  "dynamic": false,
+  "hosts": [
+    {
+      "ssh": "my-compute",
+      "slots": 4,
+      "tags": ["linux", "x86_64"],
+      "speedup": 2.5,
+      "up_mbps": 80,
+      "down_mbps": 120,
+      "setup_seconds": 5,
+      "transfer_seconds": 1,
+      "price_per_hour": 1.9,
+      "up_price_per_gb": 0,
+      "down_price_per_gb": 0,
+      "fixed_cost": 0,
+      "compress": false,
+      "operation_timeout": 300
+    }
+  ]
+}

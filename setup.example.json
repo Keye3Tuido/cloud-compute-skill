@@ -1,0 +1,8 @@
+{
+  "check": [
+    [".local/share/cloud-compute-example/bin/python", "-m", "pip", "--version"]
+  ],
+  "setup": [
+    ["python3", "-m", "venv", ".local/share/cloud-compute-example"]
+  ]
+}

@@ -1,0 +1,10 @@
+schema_version: "1.0"
+purpose: "验证调度行为、传输及 MCP 协议"
+contents_summary: "可重复的本机 SSH 替身和标准 MCP 客户端测试"
+files:
+  - name: "test_cloud_compute.py"
+    purpose: "验证基础选路、动态分片、硬件探测和数据回传"
+  - name: "test_host_admin.py"
+    purpose: "验证候选发现、依赖检查、环境准备与主机登记"
+  - name: "test_mcp_server.py"
+    purpose: "验证标准 MCP 连接、权限、提交和状态查询"

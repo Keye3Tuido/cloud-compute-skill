@@ -1,0 +1,13 @@
+schema_version: "1.0"
+write_check:
+  excluded_paths:
+    - .doc-forest
+    - .todos.yml
+forest:
+  allowlist: []
+  excluded_paths:
+    - .git
+    - .venv
+    - venv
+    - __pycache__
+    - .cloud-compute-results

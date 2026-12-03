@@ -1,0 +1,6 @@
+.agent-workflow-audit.jsonl
+..todos.yml.lock
+
+__pycache__/
+.venv/
+.cloud-compute-results/
