@@ -1,5 +1,4 @@
 {
-  "local_slots": 4,
   "local_tags": ["macos", "arm64"],
   "budget": 2,
   "min_saving": 0.2,

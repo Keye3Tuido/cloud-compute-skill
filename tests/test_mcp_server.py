@@ -109,6 +109,29 @@ class McpTests(unittest.IsolatedAsyncioTestCase):
         runs = self.workspace / '.cloud-compute-results/mcp' / request['request_id'] / 'artifacts'
         self.assertEqual(len(list(runs.glob('run-*'))), 1)
 
+    async def test_short_plan_and_submit_do_not_probe_ssh(self):
+        called = self.workspace / 'ssh-called'
+        self.ssh.write_text(f'#!/bin/sh\ntouch "{called}"\nexit 255\n')
+        manifest = json.loads(self.manifest.read_text())
+        for shard in manifest['jobs']:
+            shard['local_seconds'] = .5
+        self.manifest.write_text(json.dumps(manifest))
+        async with self.connect('--allow-cloud') as session:
+            request = {'manifest': 'job.json', 'use_cloud': True}
+            plan = await self.call(session, 'compute_plan', **request, first_check=True)
+            self.assertEqual(plan['selected']['mode'], 'local')
+            self.assertNotIn('notice', plan)
+            submitted = await self.call(session, 'compute_submit', **request, first_check=True)
+            job_id = submitted['job_id']
+            for _ in range(60):
+                status = await self.call(session, 'compute_status', job_id=job_id)
+                if status['state'] != 'running':
+                    break
+                await asyncio.sleep(.05)
+            self.assertEqual(status['state'], 'succeeded', status)
+            self.assertEqual(submitted['plan']['mode'], 'local')
+        self.assertFalse(called.exists())
+
     async def test_workspace_and_cloud_permissions(self):
         outside = self.workspace.parent / 'outside.json'
         outside.write_text(self.manifest.read_text())
@@ -129,6 +152,70 @@ class McpTests(unittest.IsolatedAsyncioTestCase):
             remote = await self.call(session, 'compute_plan', manifest='job.json', use_cloud=True)
             self.assertEqual(local['selected']['mode'], 'local')
             self.assertEqual(remote['selected']['mode'], 'remote')
+
+    async def test_restart_safe_submit_exposes_initial_route_and_actual_workers(self):
+        manifest = json.loads(self.manifest.read_text())
+        manifest['restart_safe'] = True
+        self.manifest.write_text(json.dumps(manifest))
+        self.ssh.write_text('#!/bin/sh\nfor arg do command=$arg; done\nexec /bin/sh -c "$command"\n')
+        async with self.connect('--allow-cloud') as session:
+            submitted = await self.call(session, 'compute_submit', manifest='job.json', use_cloud=True)
+            self.assertTrue(submitted['background_evaluation'])
+            self.assertEqual(submitted['plan']['mode'], 'local')
+            for _ in range(100):
+                status = await self.call(session, 'compute_status', job_id=submitted['job_id'])
+                if status['state'] != 'running':
+                    break
+                await asyncio.sleep(.05)
+            self.assertEqual(status['state'], 'succeeded')
+            self.assertEqual({item['host'] for item in status['jobs']}, {'local'})
+
+    async def test_plan_submit_and_runner_share_a_fresh_hardware_probe(self):
+        probes = self.workspace / 'probe-count'
+        capacity = self.workspace / 'capacity-count'
+        self.ssh.write_text('#!/bin/sh\nfor arg do command=$arg; done\n'
+                            'case "$command" in\n'
+                            f'  *" capacity-only cpu && mktemp"*) echo hit >> "{capacity}";;\n'
+                            f'  *"import platform"*) echo hit >> "{probes}";;\n'
+                            'esac\n'
+                            'exec /bin/sh -c "$command"\n')
+        async with self.connect('--allow-cloud') as session:
+            request = dict(manifest='job.json', use_cloud=True, jobs=['one'])
+            self.assertEqual((await self.call(session, 'compute_plan', **request))['selected']['mode'], 'remote')
+            submitted = await self.call(session, 'compute_submit', **request)
+            for _ in range(100):
+                status = await self.call(session, 'compute_status', job_id=submitted['job_id'])
+                if status['state'] != 'running':
+                    break
+                await asyncio.sleep(.05)
+            self.assertEqual(status['state'], 'succeeded')
+            self.assertEqual(status['jobs'][0]['host'], 'demo')
+            self.assertEqual(probes.read_text().splitlines(), ['hit'])
+            self.assertEqual(capacity.read_text().splitlines(), ['hit'])
+
+    async def test_cached_probe_rechecks_remote_capacity_before_upload(self):
+        uploads = self.workspace / 'uploads'
+        self.ssh.write_text('#!/bin/sh\nfor arg do command=$arg; done\n'
+                            'case "$command" in\n'
+                            '  *" capacity-only cpu && mktemp"*)\n'
+                            '    printf \'%s\\n\' \'{"os":"Linux","visible_cpus":4,"memory_available_bytes":0}\'\n'
+                            '    exec /bin/sh -c "${command##* && }";;\n'
+                            f'  *"tar -xf -"*) echo hit >> "{uploads}";;\n'
+                            'esac\nexec /bin/sh -c "$command"\n')
+        async with self.connect('--allow-cloud') as session:
+            request = dict(manifest='job.json', use_cloud=True, jobs=['one'])
+            submitted = await self.call(session, 'compute_submit', **request)
+            self.assertEqual(submitted['plan']['mode'], 'remote')
+            for _ in range(100):
+                status = await self.call(session, 'compute_status', job_id=submitted['job_id'])
+                if status['state'] != 'running':
+                    break
+                await asyncio.sleep(.05)
+            self.assertEqual(status['state'], 'succeeded')
+            self.assertEqual(status['jobs'][0]['host'], 'local')
+            self.assertFalse(uploads.exists())
+            report = json.loads(Path(status['report']).read_text())
+            self.assertEqual(report['replans'][0]['failures'][0]['failure_kind'], 'capacity_changed')
 
     async def test_cloud_submit_excludes_offline_worker_without_check_flag(self):
         self.ssh.write_text('#!/bin/sh\nexit 255\n')

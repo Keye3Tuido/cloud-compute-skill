@@ -2,7 +2,8 @@
 """Expose the cloud compute runner to local MCP clients over stdio or a private Unix socket."""
 
 import argparse
-from contextlib import contextmanager
+from collections import OrderedDict
+from contextlib import ExitStack, contextmanager
 import fcntl
 import json
 import os
@@ -12,7 +13,8 @@ import signal
 import stat
 import subprocess
 import sys
-from threading import Thread
+import tempfile
+from threading import Lock, Thread
 from typing import Any
 from uuid import uuid4
 
@@ -34,9 +36,15 @@ JOB_ID = re.compile(r'[0-9a-f]{32}\Z')
 # The supervisor holds the run lock and writes the exit code even after a client disconnects.
 SUPERVISOR = '''
 from pathlib import Path
-import subprocess, sys
+import os, subprocess, sys
+observation_fd = int(sys.argv[2])
+env = os.environ.copy()
+fds = ()
+if observation_fd >= 0:
+    env['CLOUD_COMPUTE_OBSERVATION_FD'] = str(observation_fd)
+    fds = (observation_fd,)
 try:
-    code = subprocess.call(sys.argv[2:])
+    code = subprocess.call(sys.argv[3:], env=env, pass_fds=fds)
 except OSError as error:
     print(error, file=sys.stderr)
     code = 2
@@ -59,6 +67,8 @@ def create_server(workspace, config, allow_cloud, allow_probe=False, read_only=F
     store = workspace / '.cloud-compute-results' / 'mcp'
     server = MCPServer('cloud-compute-skill')
     read_hint = ToolAnnotations(read_only_hint=True)
+    observations = OrderedDict()
+    observation_lock = Lock()
 
     def workspace_path(path):
         resolved = path.resolve()
@@ -66,7 +76,7 @@ def create_server(workspace, config, allow_cloud, allow_probe=False, read_only=F
             raise ToolError('workspace_boundary: Use a path inside the directory returned by compute_probe.')
         return resolved
 
-    def request(manifest, use_cloud, jobs, check_hosts):
+    def request(manifest, use_cloud, jobs, check_hosts, first_check=False, *, start_local=False):
         relative = Path(manifest)
         if relative.is_absolute():
             raise ToolError('manifest_path_required: Give compute_plan a workspace-relative manifest path.')
@@ -76,8 +86,23 @@ def create_server(workspace, config, allow_cloud, allow_probe=False, read_only=F
         if use_cloud and not allow_cloud:
             raise ToolError('cloud_execution_disabled: Use use_cloud=false or enable --allow-cloud in the service configuration.')
         try:
-            return path, build_plan(path, config=config, allow_cloud=use_cloud,
-                                    job_ids=jobs or [], check_hosts=check_hosts)[3]
+            key = (path, tuple(sorted(set(jobs or []))), check_hosts)
+            with observation_lock:
+                previous = observations.get(key) if use_cloud else None
+            planning = {}
+            report = build_plan(path, config=config, allow_cloud=use_cloud, job_ids=jobs or [],
+                                check_hosts=check_hosts, first_check=first_check, start_local=start_local,
+                                planning=planning, observation=previous)[3]
+            observation = planning.get('observation')
+            if observation is not None:
+                with observation_lock:
+                    current = observations.get(key)
+                    if current is None or observation['measured_at'] >= current['measured_at']:
+                        observations[key] = observation
+                        observations.move_to_end(key)
+                        if len(observations) > 64:
+                            observations.popitem(last=False)
+            return path, report, observation
         except (ValueError, OSError, KeyError, TypeError) as error:
             raise ToolError(str(error)) from error
 
@@ -186,12 +211,13 @@ def create_server(workspace, config, allow_cloud, allow_probe=False, read_only=F
 
     @server.tool(annotations=read_hint, structured_output=True)
     def compute_plan(manifest: str, use_cloud: bool = False, jobs: list[str] | None = None,
-                     check_hosts: bool = False) -> dict[str, Any]:
-        """Estimate routes and cost for a workspace manifest. Probe authorized SSH workers without uploading."""
-        return request(manifest, use_cloud, jobs, check_hosts)[1]
+                     check_hosts: bool = False, first_check: bool = False) -> dict[str, Any]:
+        """Estimate routes and cost. Probe authorized SSH workers only if needed, without uploading."""
+        return request(manifest, use_cloud, jobs, check_hosts, first_check)[1]
 
     def compute_submit(manifest: str, use_cloud: bool = False, jobs: list[str] | None = None,
-                       check_hosts: bool = False, request_id: str | None = None) -> dict[str, Any]:
+                       check_hosts: bool = False, request_id: str | None = None,
+                       first_check: bool = False) -> dict[str, Any]:
         """Start a trusted manifest. Supply a lowercase UUID v4 hex request_id and reuse it on retry.
 
         The request ID is also the job ID for compute_status, even if this response is lost.
@@ -215,20 +241,35 @@ def create_server(workspace, config, allow_cloud, allow_probe=False, read_only=F
                 return saved['response']
             if (directory / 'run.lock').is_file():
                 raise ToolError('request_id_conflict: Use compute_status for the existing job.')
-            path, plan = request(manifest, use_cloud, jobs, check_hosts)
+            path, plan, observation = request(manifest, use_cloud, jobs, check_hosts, first_check, start_local=True)
             response = {'job_id': job_id, 'plan': plan['selected']}
+            if 'notice' in plan:
+                response['notice'] = plan['notice']
+            if plan.get('background_evaluation'):
+                response['background_evaluation'] = True
             command = [sys.executable, str(RUNNER), 'run', str(path), '--output', str(directory / 'artifacts')]
             if config is not None:
                 command += ['--config', str(config)]
             if use_cloud:
                 command.append('--allow-cloud')
+            if first_check and plan.get('background_evaluation'):
+                command.append('--first-check')
             if check_hosts:
                 command.append('--check-hosts')
             for job in signature['jobs']:
                 command.extend(['--job', job])
-            with ((directory / 'logs.txt').open('wb') as logs,
+            with (ExitStack() as inherited,
+                  (directory / 'logs.txt').open('wb') as logs,
                   (directory / 'report.json').open('wb') as report,
                   (directory / 'run.lock').open('xb') as lock):
+                fds = [lock.fileno()]
+                observation_fd = -1
+                if observation is not None:
+                    handle = inherited.enter_context(tempfile.TemporaryFile(mode='w+t', encoding='utf-8'))
+                    json.dump(observation, handle)
+                    handle.seek(0)
+                    observation_fd = handle.fileno()
+                    fds.append(observation_fd)
                 fcntl.flock(lock, fcntl.LOCK_EX)
                 # Publish recovery metadata before the supervisor can start work.
                 pending = record.with_suffix('.tmp')
@@ -236,9 +277,9 @@ def create_server(workspace, config, allow_cloud, allow_probe=False, read_only=F
                 pending.replace(record)
                 try:
                     child = subprocess.Popen(
-                        [sys.executable, '-c', SUPERVISOR, str(directory / 'exit_code'), *command],
+                        [sys.executable, '-c', SUPERVISOR, str(directory / 'exit_code'), str(observation_fd), *command],
                         cwd=workspace, stdin=subprocess.DEVNULL, stdout=report, stderr=logs,
-                        pass_fds=(lock.fileno(),), start_new_session=True,
+                        pass_fds=tuple(fds), start_new_session=True,
                     )
                 except OSError as error:
                     logs.write(f'Could not start supervisor: {error}\n'.encode())

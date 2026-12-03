@@ -2,8 +2,10 @@
 """Plan and run independent, explicitly staged jobs on local or SSH workers."""
 
 import argparse
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import ExitStack, contextmanager
+from copy import deepcopy
 from datetime import datetime, timezone
 import fcntl
 import hashlib
@@ -12,7 +14,6 @@ import math
 import os
 from pathlib import Path, PurePosixPath
 import re
-from queue import Empty, Queue
 import shlex
 import shutil
 import signal
@@ -21,7 +22,7 @@ import sys
 import tarfile
 import tempfile
 import time
-from threading import Event, Timer
+from threading import Event, Lock, Thread, Timer
 from uuid import uuid4
 
 if __package__:
@@ -34,6 +35,9 @@ ID = re.compile(r'[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}\Z')
 SSH = ['ssh', '-T', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes',
        '-o', 'ConnectTimeout=10', '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=2']
 LOCAL = {'ssh': 'local', 'speedup': 1, 'price_per_hour': 0}
+SSH_PROBE_TIMEOUT_SECONDS = 15
+PROBE_MAX_AGE_SECONDS = 5
+GPU_TAGS = {'cuda', 'gpu', 'rocm'}
 
 # The worker times out the command even if the client loses its connection.
 WORKER = '''
@@ -106,10 +110,14 @@ def file_bytes(root, files):
 def read_job(manifest):
     root = manifest.resolve().parent
     job = json.loads(manifest.read_text())
+    # Older versions used this name for internal execution state. Never accept it from a manifest.
+    job.pop('_probe_hosts', None)
     shared = paths(job.get('shared', []), 'shared')
     job['shared'] = shared
     job['shared_bytes'] = file_bytes(root, shared)
     job['requires'] = strings(job.get('requires', []), 'requires')
+    if type(job.get('restart_safe', False)) is not bool:
+        raise ValueError('restart_safe must be true or false')
     resources = job.get('resources', {})
     defaults = {'cpu_cores': 1, 'memory_mib': 1024, 'gpu_memory_mib': 4096, 'gpu_percent': 50}
     if not isinstance(resources, dict) or resources.keys() - defaults.keys():
@@ -150,7 +158,8 @@ def slots(value):
 def read_profile(config, allow_cloud, *, profile=None):
     if profile is None:
         profile = json.loads(config.read_text()) if config else {}
-    local = dict(LOCAL, slots=slots(profile.get('local_slots', 1)),
+    local_limit = profile.get('local_slots')
+    local = dict(LOCAL, slots=slots(local_limit) if local_limit is not None else None,
                  tags=strings(profile.get('local_tags', []), 'local_tags'))
     budget = profile.get('budget', 0)
     if budget is not None:
@@ -191,7 +200,8 @@ def read_profile(config, allow_cloud, *, profile=None):
 
 
 def transfer(host, size, direction, concurrency=1):
-    return host['transfer_seconds'] + size * 8 * concurrency / (host[f'{direction}_mbps'] * 1_000_000)
+    return max(host['transfer_seconds'], host.get('ssh_seconds', 0)) + (
+        size * 8 * concurrency / (host[f'{direction}_mbps'] * 1_000_000))
 
 
 def compute_seconds(host, job):
@@ -207,7 +217,7 @@ def overhead(host, shard, mode, concurrency):
         return 0
     download = transfer(host, shard['output_bytes'], 'down', concurrency) if shard['outputs'] else 0
     upload = transfer(host, shard['input_bytes'], 'up', concurrency) if shard['inputs'] and mode == 'rolling' else 0
-    return upload + download
+    return max(host['transfer_seconds'], host.get('ssh_seconds', 0)) + upload + download
 
 
 def schedule(job, hosts, mode):
@@ -282,7 +292,7 @@ def schedule(job, hosts, mode):
             'within_timeouts': within_timeouts, 'lanes': lanes}
 
 
-def plan(job, local, hosts, budget, saving, dynamic=False, worker=None):
+def plan(job, local, hosts, budget, saving, dynamic=False, worker=None, *, probe_seconds=0):
     required = set(job['requires'])
     local_supported = required <= set(local['tags'])
     baseline = schedule(job, [local], 'rolling') if local_supported else None
@@ -317,10 +327,11 @@ def plan(job, local, hosts, budget, saving, dynamic=False, worker=None):
     candidates = [option for option in candidates if option is not None]
     feasible = [option for option in candidates if option['within_timeouts'] and within_budget(option) and
                 (option['mode'] == 'local' or not baseline or
-                 option['estimated_seconds'] < baseline['estimated_seconds'] * (1 - saving))]
+                 option['estimated_seconds'] + probe_seconds < baseline['estimated_seconds'] * (1 - saving))]
     if not feasible:
         raise ValueError('No eligible plan. Check tags, runtime estimates, cloud permission, command deadlines, transfer limits and budget.')
-    selected = min(feasible, key=lambda option: (option['estimated_seconds'],
+    selected = min(feasible, key=lambda option: (option['estimated_seconds'] +
+                                                (probe_seconds if option['mode'] != 'local' else 0),
                                                 math.inf if option['estimated_cost'] is None else option['estimated_cost'],
                                                 option['dispatch'] != 'dynamic'))
     return selected, candidates, baseline, estimates_known
@@ -337,30 +348,60 @@ def ssh(host, command, **kwargs):
     return subprocess.run([*SSH, '--', host['ssh'], command], timeout=host.get('operation_timeout', 300), **kwargs)
 
 
+def probe_ssh(host, command, timeout, stop):
+    argv = [*SSH, '--', host['ssh'], command]
+    with subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          text=True, start_new_session=True) as child:
+        deadline = time.monotonic() + timeout
+        try:
+            while not stop.is_set() and (remaining := deadline - time.monotonic()) > 0:
+                try:
+                    stdout, stderr = child.communicate(timeout=min(.05, remaining))
+                    response = subprocess.CompletedProcess(argv, child.returncode, stdout, stderr)
+                    response.check_returncode()
+                    return response
+                except subprocess.TimeoutExpired:
+                    pass
+            raise subprocess.TimeoutExpired(argv, timeout)
+        finally:
+            if child.returncode is None:
+                kill_group(child)
+
 
 def default_profile(config):
     default = Path.home() / '.config' / 'cloud-compute-skill' / 'profile.json'
     return config or (default if default.is_file() else None)
 
 
-def probe_hosts(local, hosts, *, include_local=True, connectivity_only=False):
+def probe_hosts(local, hosts, *, include_local=True, connectivity_only=False, local_snapshot=None, stop=None,
+                timeout=None):
     command = ('command -v python3 >/dev/null' if connectivity_only else
                shlex.join(['python3', '-c', Path(host_probe.__file__).read_text()]))
+    maximum = 6 if connectivity_only else SSH_PROBE_TIMEOUT_SECONDS
+    deadline = time.monotonic() + (min(timeout, maximum) if timeout is not None else maximum)
+    stop = stop or Event()
 
     def inspect(host):
         name = host['ssh']
         info = {'host': name, 'configured_slots': host.get('slots'), 'tags': host['tags']}
         try:
             if name == 'local':
-                hardware = host_probe.collect()
+                hardware = host_probe.collect() if local_snapshot is None else local_snapshot
             else:
-                timeout = 6 if connectivity_only else 15
-                response = ssh({**host, 'operation_timeout': timeout}, command, capture_output=True, text=True, check=True)
+                if stop.is_set():
+                    return {**info, 'reachable': False, 'failure_kind': 'canceled'}
+                started = time.monotonic()
+                remaining = deadline - started
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired('ssh', 0)
+                response = probe_ssh(host, command, remaining, stop)
+                elapsed = time.monotonic() - started
                 if connectivity_only:
                     return {**info, 'reachable': True}
                 hardware = json.loads(response.stdout)
                 if not isinstance(hardware, dict) or 'os' not in hardware:
                     raise ValueError('Invalid hardware report')
+                hardware['ssh_seconds'] = max(0, elapsed - hardware.pop('collection_seconds', 0))
             return {**info, 'reachable': True, **hardware}
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             return {**info, 'reachable': False, 'error': type(error).__name__,
@@ -390,7 +431,7 @@ def worker_capacity(machine, ceiling, job):
         limits.append(0)
     if ram_free is not None:
         limits.append(int(ram_free // (demand['memory_mib'] * 2**20)))
-    if set(job['requires']) & {'cuda', 'gpu', 'rocm'}:
+    if GPU_TAGS.intersection(job['requires']):
         # The scheduler does not bind a shard to a device; use the default GPU.
         gpus = [gpu for gpu in machine.get('gpus', []) if gpu.get('vram_mib')]
         if gpus:
@@ -412,6 +453,16 @@ def worker_capacity(machine, ceiling, job):
     return capacity, 'available' if capacity else 'resource_headroom'
 
 
+def local_for_job(local, job):
+    try:
+        machine = host_probe.local_capacity()
+    except OSError:
+        machine = {}
+    capacity, _ = worker_capacity(machine, local['slots'], job)
+    # Keep a usable local fallback when a temporary resource dip gives a zero estimate.
+    return {**local, 'slots': max(1, capacity)}, capacity, machine
+
+
 def state_path():
     return Path.home() / '.local' / 'state' / 'cloud-compute-skill'
 
@@ -421,14 +472,14 @@ def reservation_path():
 
 
 @contextmanager
-def admission(enabled):
+def admission(enabled, *, wait=True):
     if not enabled:
         yield
         return
     root = reservation_path()
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (root / 'admission.lock').open('ab') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        fcntl.flock(lock, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
         yield
 
 
@@ -478,11 +529,12 @@ def available_workers(hosts, inspection, job, *, prune=False):
                 state = 'reserved_capacity'
         machine.update(available_slots=slots, capacity_state=state)
         if slots:
-            eligible.append({**host, 'slots': slots})
+            eligible.append({**host, 'slots': slots, 'ssh_seconds': machine.get('ssh_seconds', 0),
+                             'configured_slot_limit': host.get('slots')})
     return eligible
 
 
-def check_availability(config=None, *, probe_remote=True, first_check=False, state_dir=None):
+def check_availability(config=None, *, probe_remote=True, first_check=False, state_dir=None, observations=None, wait=True):
     """Observe only registered hosts and report changes since the previous check."""
     state_dir = state_dir or state_path()
     state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -490,7 +542,7 @@ def check_availability(config=None, *, probe_remote=True, first_check=False, sta
     suffix = '-remote' if probe_remote else '-local'
     state = state_dir / f'availability-{identity}{suffix}.json'
     with state.with_suffix('.lock').open('a') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        fcntl.flock(lock, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
         configured = default_profile(config)
         profile = json.loads(configured.read_text()) if configured else {}
         if not isinstance(profile, dict):
@@ -501,16 +553,21 @@ def check_availability(config=None, *, probe_remote=True, first_check=False, sta
         state_source = hosts if probe_remote else []
         statuses = {host['ssh']: 'unchecked' for host in hosts}
         if state_source:
-            report = probe_hosts(local, state_source, include_local=False, connectivity_only=True)
-            statuses = {item['host']: 'available' if item['reachable'] else 'unavailable'
-                        for item in report['machines']}
-        snapshot = {'profile_digest': digest, 'hosts': statuses}
+            if observations is None:
+                observations = probe_hosts(local, state_source, include_local=False, connectivity_only=True)['machines']
+            statuses.update((item['host'], 'available' if item['reachable'] else 'unavailable')
+                            for item in observations if item['host'] in statuses)
         try:
             previous = json.loads(state.read_text())
             if not isinstance(previous, dict):
                 previous = None
         except (FileNotFoundError, ValueError):
             previous = None
+        if probe_remote and previous and previous.get('profile_digest') == digest:
+            for name, status in statuses.items():
+                if status == 'unchecked':
+                    statuses[name] = previous.get('hosts', {}).get(name, status)
+        snapshot = {'profile_digest': digest, 'hosts': statuses}
         if previous != snapshot:
             with tempfile.NamedTemporaryFile(mode='w', dir=state_dir, delete=False) as handle:
                 pending = Path(handle.name)
@@ -590,10 +647,10 @@ def failure_kind(error):
 
 
 class StagingFailure(Exception):
-    def __init__(self, stage, error):
+    def __init__(self, stage, error, kind=None):
         super().__init__(str(error))
         self.stage = stage
-        self.kind = failure_kind(error)
+        self.kind = kind or failure_kind(error)
 
 
 OPERATION_ERRORS = (OSError, ValueError, subprocess.SubprocessError, tarfile.TarError)
@@ -601,22 +658,45 @@ EXECUTION_ERRORS = OPERATION_ERRORS + (RuntimeError,)
 STAGING_ERRORS = OPERATION_ERRORS + (StagingFailure,)
 
 
-def stream(argv, prefix, cwd=None, completion=None, timeout=None):
+def kill_group(child):
+    try:
+        os.killpg(child.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
+def stream(argv, prefix, cwd=None, completion=None, timeout=None, cancel=None):
+    if cancel is not None and cancel.is_set():
+        return None
     with subprocess.Popen(argv, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                           stderr=subprocess.STDOUT, text=True, errors='replace', bufsize=1,
                           start_new_session=timeout is not None) as child:
         expired = Event()
+        finished = Event()
+        canceled = Event()
 
         def abort():
             expired.set()
-            try:
-                os.killpg(child.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+            kill_group(child)
+
+        def watch():
+            while not finished.is_set():
+                if child.poll() is not None:
+                    # Descendants can keep stdout open after the command has already exited.
+                    kill_group(child)
+                    return
+                if cancel.wait(.02):
+                    if not finished.is_set():
+                        canceled.set()
+                        kill_group(child)
+                    return
 
         timer = Timer(timeout, abort) if timeout is not None else None
         if timer:
             timer.start()
+        watcher = Thread(target=watch) if cancel is not None else None
+        if watcher:
+            watcher.start()
         result = None
         try:
             for line in child.stdout:
@@ -626,6 +706,10 @@ def stream(argv, prefix, cwd=None, completion=None, timeout=None):
                     log(f'[{prefix}] {line.rstrip()}')
             code = child.wait()
         finally:
+            finished.set()
+            if watcher:
+                watcher.join()
+                kill_group(child)
             if timer:
                 timer.cancel()
                 timer.join()
@@ -635,14 +719,28 @@ def stream(argv, prefix, cwd=None, completion=None, timeout=None):
             if code == 255:
                 raise subprocess.CalledProcessError(code, argv[0])
             raise RuntimeError('Remote worker did not confirm its exit status')
+        if cancel is not None:
+            if expired.is_set() and code == -signal.SIGKILL:
+                return 124
+            if canceled.is_set() and code == -signal.SIGKILL:
+                return None
         return result if completion else code
 
 
-def prepare_remote(host, root, job, shards, mode, stack, retain):
+def prepare_remote(host, root, job, shards, mode, stack, retain, *, recheck=()):
     template = ('"$HOME/.cloud-compute.XXXXXXXX"' if not host.get('work_root') else
                 shlex.quote(host['work_root'].rstrip('/') + '/.cloud-compute.XXXXXXXX'))
-    response = ssh(host, f'mktemp -d {template}', capture_output=True, text=True, check=True)
-    workspace = response.stdout.strip()
+    command = f'mktemp -d {template}'
+    connection = host
+    if recheck:
+        device = 'gpu' if GPU_TAGS.intersection(job['requires']) else 'cpu'
+        capacity = shlex.join(['python3', '-c', Path(host_probe.__file__).read_text(), 'capacity-only', device])
+        command = f'{capacity} && {command}'
+        connection = {**host, 'operation_timeout': min(SSH_PROBE_TIMEOUT_SECONDS, host['operation_timeout'])}
+    response = ssh(connection, command, capture_output=True, text=True, check=True)
+    snapshot, _, workspace = response.stdout.strip().rpartition('\n')
+    if not recheck and snapshot:
+        raise ValueError(f'Unexpected temporary path from {host["ssh"]}')
     if not re.fullmatch(r'/(?:[^\r\n]*/)?\.cloud-compute\.[A-Za-z0-9]+', workspace):
         raise ValueError(f'Unexpected temporary path from {host["ssh"]}')
 
@@ -656,6 +754,14 @@ def prepare_remote(host, root, job, shards, mode, stack, retain):
             log(f'[{host["ssh"]}] cleanup failed for {workspace}')
 
     stack.callback(cleanup)
+    if recheck:
+        machine = json.loads(snapshot)
+        if not isinstance(machine, dict) or 'os' not in machine:
+            raise ValueError(f'Invalid live capacity report from {host["ssh"]}')
+        slots, _ = worker_capacity(machine, host['configured_slot_limit'], job)
+        pending = active_reservations(host['ssh']) - set(machine.get('active_reservations', [])) - set(recheck)
+        if slots - len(pending) < len(recheck):
+            raise StagingFailure('setup', f'Available capacity changed on {host["ssh"]}', 'capacity_changed')
     directories = ['base', *(f'jobs/{shard["id"]}' for shard in shards)]
     ssh(host, remote_cd(workspace, shlex.join(['mkdir', '-p', *directories])), check=True)
     entries = [(file, f'base/{file}') for file in job['shared']]
@@ -668,7 +774,7 @@ def prepare_remote(host, root, job, shards, mode, stack, retain):
     return workspace
 
 
-def run_shard(host, root, shared, shard, mode, remote, local, results, reservation=None):
+def run_shard(host, root, shared, shard, mode, remote, local, results, reservation=None, *, cancel=None):
     name = shard['id']
     prefix = f'{host["ssh"]}/{name}'
     status = {'id': name, 'host': host['ssh'], 'exit_code': None}
@@ -708,7 +814,13 @@ def run_shard(host, root, shared, shard, mode, remote, local, results, reservati
             worker[0] = sys.executable
             stage = 'command'
             command_start = time.monotonic()
-            status['exit_code'] = stream(['env', 'PYTHONUNBUFFERED=1', *worker], prefix, cwd=work)
+            if cancel is None:
+                status['exit_code'] = stream(['env', 'PYTHONUNBUFFERED=1', *worker], prefix, cwd=work)
+            else:
+                status['exit_code'] = stream(['env', 'PYTHONUNBUFFERED=1', *shard['argv']], prefix,
+                                             cwd=work, timeout=shard['timeout_seconds'], cancel=cancel)
+                if status['exit_code'] is None:
+                    return {**status, 'state': 'canceled'}
             status['command_seconds'] = round(time.monotonic() - command_start, 3)
             if status['exit_code'] == 0:
                 stage = 'collect'
@@ -734,7 +846,67 @@ def run_shard(host, root, shared, shard, mode, remote, local, results, reservati
     return status
 
 
-def execute(root, job, selected, output, report, policy, sample_worker, reservations):
+class RollingDispatch:
+    """Keep planned queues and let idle lanes steal profitable work from their tails."""
+
+    def __init__(self, job, lanes, budget, estimated_cost):
+        self.lock = Lock()
+        self.hosts = [lane['host'] for lane in lanes]
+        self.pending = [deque(lane['jobs']) for lane in lanes]
+        self.concurrency = {host['ssh']: min(host['slots'], len(job['jobs'])) for host in self.hosts}
+        now = time.monotonic()
+        self.ready = [now if host['ssh'] == 'local' else
+                      now + host['setup_seconds'] + transfer(host, job['shared_bytes'], 'up')
+                      for host in self.hosts]
+        self.queued = [sum(self.duration(host, shard) for shard in queue)
+                       for host, queue in zip(self.hosts, self.pending)]
+        self.headroom = None if budget is None else max(0, budget - estimated_cost)
+        self.additional_cost = 0
+
+    def duration(self, host, shard):
+        return compute_seconds(host, shard) + overhead(host, shard, 'rolling', self.concurrency[host['ssh']])
+
+    def extra_cost(self, donor, host, shard):
+        if self.headroom is None or host['ssh'] in ('local', donor['ssh']):
+            return 0
+        return (self.duration(host, shard) * host['price_per_hour'] / 3600 +
+                (shard['input_bytes'] * host['up_price_per_gb'] +
+                 shard['output_bytes'] * host['down_price_per_gb']) / 1_000_000_000)
+
+    def claim(self, index):
+        with self.lock:
+            now = time.monotonic()
+            host = self.hosts[index]
+            if self.pending[index]:
+                shard = self.pending[index].popleft()
+                self.queued[index] -= self.duration(host, shard)
+            else:
+                best = None
+                for donor, queue in enumerate(self.pending):
+                    if not queue:
+                        continue
+                    candidate = queue[-1]
+                    source = self.hosts[donor]
+                    duration = self.duration(host, candidate)
+                    # Moving the tail leaves the donor's current job and earlier queue entries untouched.
+                    gain = max(now, self.ready[donor]) + self.queued[donor] - (now + duration)
+                    if gain <= 0 or (best and gain <= best[0]):
+                        continue
+                    cost = self.extra_cost(source, host, candidate)
+                    if self.headroom is None or self.additional_cost + cost <= self.headroom:
+                        best = (gain, donor, cost)
+                if best is None:
+                    return None
+                _, donor, cost = best
+                shard = self.pending[donor].pop()
+                self.queued[donor] -= self.duration(self.hosts[donor], shard)
+                self.additional_cost += cost
+            self.ready[index] = now + self.duration(host, shard)
+            return shard
+
+
+def execute(root, job, selected, output, report, policy, sample_worker, reservations, *, config=None, first_check=False,
+            planning=None):
     start = time.monotonic()
     output.mkdir(exist_ok=True, parents=True)
     results = Path(tempfile.mkdtemp(prefix='run-', dir=output)).resolve()
@@ -749,17 +921,71 @@ def execute(root, job, selected, output, report, policy, sample_worker, reservat
         pending.replace(target)
         return status
 
-    def execute_round(batch, route):
-        groups = {}
-        for lane in route['lanes']:
-            groups.setdefault(lane['host']['ssh'], []).append(lane)
-        rolling = route['dispatch'] == 'dynamic'
-        queue = Queue()
-        if rolling:
-            for shard in sorted(batch['jobs'], key=lambda item: -item['local_seconds']):
-                queue.put(shard)
+    local, hosts, budget, saving, dynamic = policy
+    planning = planning or {}
+    trial_aliases = planning.get('trial_aliases', ())
+    probe_hosts_for_trial = [host for host in hosts if host['ssh'] in trial_aliases]
+    cancel_trial, stop_probe, first_dispatched = Event(), Event(), Event()
+    trial_lock = Lock()
+    trial_started, trial_finished = {}, set()
+    switch = {}
 
-        def run_group(lanes):
+    def assess_trial():
+        first_dispatched.wait()
+        if stop_probe.is_set():
+            return
+        try:
+            started = time.monotonic()
+            observation = planning.get('observation')
+            reused = observation_is_fresh(observation)
+            inspection = (deepcopy(observation['inspection']) if reused else
+                          probe_hosts(local, probe_hosts_for_trial, include_local=False, stop=stop_probe,
+                                      timeout=planning.get('probe_timeout')))
+            probe_time = time.monotonic() - started
+            if stop_probe.is_set():
+                return
+            report.update(probe=inspection, remote_probe_seconds=round(probe_time, 3))
+            if reused:
+                report['remote_probe_reused'] = True
+            try:
+                notice = check_availability(config, first_check=first_check,
+                                            observations=inspection['machines'], wait=False)['notice']
+                if notice:
+                    report['notice'] = notice
+            except (OSError, ValueError, TypeError, KeyError):
+                pass
+            with trial_lock, admission(True, wait=False):
+                if stop_probe.is_set():
+                    return
+                pending = [shard for shard in job['jobs'] if shard['id'] not in trial_finished]
+                if not pending:
+                    return
+                batch = {**job, 'jobs': pending}
+                now = time.monotonic()
+                remaining = max(sum(max(0, shard['local_seconds'] - (now - trial_started.get(shard['id'], now)))
+                                    for shard in lane['jobs'] if shard['id'] not in trial_finished)
+                                for lane in selected['lanes'])
+                available = available_workers(probe_hosts_for_trial, inspection, batch, prune=True)
+                alternative = plan(batch, selected['lanes'][0]['host'], available, budget, saving, dynamic)[0]
+                if alternative['mode'] == 'local' or alternative['estimated_seconds'] >= remaining * (1 - saving):
+                    return
+                with ExitStack() as pending_reservations:
+                    reserve(alternative, pending_reservations)
+                    reservations.enter_context(pending_reservations.pop_all())
+                switch.update(route=alternative, local_remaining_seconds=round(remaining, 3))
+                cancel_trial.set()
+        except (OSError, ValueError, TypeError, KeyError) as error:
+            log(f'Background compute assessment ended: {type(error).__name__}')
+
+    def execute_round(batch, route, *, trial=False):
+        groups = {}
+        for index, lane in enumerate(route['lanes']):
+            groups.setdefault(lane['host']['ssh'], []).append((index, lane))
+        rolling = route['dispatch'] == 'dynamic'
+        dispatcher = RollingDispatch(batch, route['lanes'], budget, route['estimated_cost']) if rolling else None
+
+        def run_group(entries):
+            lanes = [lane for _, lane in entries]
             host = lanes[0]['host']
             name = host['ssh']
             shards = [shard for lane in lanes for shard in lane['jobs']]
@@ -773,25 +999,42 @@ def execute(root, job, selected, output, report, policy, sample_worker, reservat
                     else:
                         local = None
                         log(f'[{name}] staging {len(shards)} job(s)')
+                        options = {}
+                        if report.get('remote_probe_reused') and not replans:
+                            options['recheck'] = tuple(lane['reservation'] for lane in lanes)
                         remote = prepare_remote(host, root, batch, batch['jobs'] if rolling else shards,
-                                                route['transfer'], stack, retain)
+                                                route['transfer'], stack, retain, **options)
                 except STAGING_ERRORS as error:
                     stage = error.stage if isinstance(error, StagingFailure) else 'setup'
                     kind = error.kind if isinstance(error, StagingFailure) else failure_kind(error)
                     log(f'[{name}] {stage} failed: {error}')
                     failure = {'host': name, 'stage': stage, 'failure_kind': kind, 'error': str(error)}
-                    return [], [failure]
+                    return [], [failure], []
 
-                def run_lane(lane):
+                def run_lane(entry):
+                    index, lane = entry
                     statuses = []
                     fixed = iter(lane['jobs'])
                     while not unavailable.is_set():
-                        try:
-                            shard = queue.get_nowait() if rolling else next(fixed)
-                        except (Empty, StopIteration):
+                        if trial and cancel_trial.is_set():
                             break
+                        shard = dispatcher.claim(index) if rolling else next(fixed, None)
+                        if shard is None:
+                            break
+                        options = {}
+                        if trial:
+                            with trial_lock:
+                                trial_started[shard['id']] = time.monotonic()
+                            first_dispatched.set()
+                            options['cancel'] = cancel_trial
                         status = run_shard(host, root, batch['shared'], shard, route['transfer'],
-                                           remote, local, results, lane.get('reservation'))
+                                           remote, local, results, lane.get('reservation'), **options)
+                        if trial:
+                            if status['state'] == 'canceled':
+                                statuses.append(status)
+                                break
+                            with trial_lock:
+                                trial_finished.add(shard['id'])
                         if 'remote_workspace' in status:
                             retain.set()
                         if remote and (status['state'] in ('unknown', 'not_started') or
@@ -804,23 +1047,50 @@ def execute(root, job, selected, output, report, policy, sample_worker, reservat
                     return statuses
 
                 with ThreadPoolExecutor(max_workers=len(lanes)) as pool:
-                    statuses = [status for lane in pool.map(run_lane, lanes) for status in lane]
+                    statuses = [status for lane in pool.map(run_lane, entries) for status in lane]
                 failures = [status for status in statuses if status['state'] == 'not_started' or
                             (unavailable.is_set() and status['state'] in ('unknown', 'result_unavailable'))]
-                return [status for status in statuses if status['state'] != 'not_started'], failures
+                return [status for status in statuses if status['state'] not in ('not_started', 'canceled')], failures, [
+                    status['id'] for status in statuses if status['state'] == 'canceled']
 
         with ThreadPoolExecutor(max_workers=len(groups)) as pool:
-            rounds = [pool.submit(run_group, lanes) for lanes in groups.values()]
-            return [future.result() for future in as_completed(rounds)]
+            rounds = [pool.submit(run_group, entries) for entries in groups.values()]
+            outcomes = [future.result() for future in as_completed(rounds)]
+        return outcomes, dispatcher.additional_cost if dispatcher else 0
 
-    local, hosts, budget, saving, dynamic = policy
     remaining_hosts = hosts
     statuses, replans = {}, []
     batch, route = job, selected
-    while True:
+    if probe_hosts_for_trial:
+        assessment = Thread(target=assess_trial)
+        assessment.start()
+        try:
+            outcomes, _ = execute_round(batch, route, trial=True)
+        finally:
+            stop_probe.set()
+            first_dispatched.set()
+            assessment.join()
+        for finished, _, _ in outcomes:
+            statuses.update((status['id'], status) for status in finished)
+        if switch and len(statuses) < len(job['jobs']):
+            route = switch.pop('route')
+            route['lanes'] = [{**lane, 'jobs': pending} for lane in route['lanes']
+                              if (pending := [shard for shard in lane['jobs'] if shard['id'] not in statuses])]
+            names = {lane['host']['ssh'] for lane in route['lanes']}
+            route['mode'] = ('split' if len(names) > 1 else 'remote') if names - {'local'} else 'local'
+            if route['mode'] == 'local':
+                route.update(transfer='none', dispatch='fixed')
+            batch = {**job, 'jobs': [shard for shard in job['jobs'] if shard['id'] not in statuses]}
+            switch.update(selected=public(route), canceled=sorted(name for _, _, canceled in outcomes for name in canceled))
+            log('Switch: ' + json.dumps(switch, ensure_ascii=False))
+        else:
+            switch = {}
+            reservations.close()
+    while len(statuses) < len(job['jobs']):
         failures = []
         try:
-            for finished, errors in execute_round(batch, route):
+            outcomes, additional_cost = execute_round(batch, route)
+            for finished, errors, _ in outcomes:
                 statuses.update((status['id'], status) for status in finished)
                 failures.extend(errors)
         finally:
@@ -831,7 +1101,7 @@ def execute(root, job, selected, output, report, policy, sample_worker, reservat
         failed_hosts = {failure['host'] for failure in failures}
         remaining_hosts = [host for host in remaining_hosts if host['ssh'] not in failed_hosts]
         if budget is not None:
-            budget = max(0, budget - route['estimated_cost'])
+            budget = max(0, budget - route['estimated_cost'] - additional_cost)
         batch = {**job, 'jobs': pending}
         retry = {'failures': failures, 'jobs': [shard['id'] for shard in pending]}
         replans.append(retry)
@@ -840,13 +1110,12 @@ def execute(root, job, selected, output, report, policy, sample_worker, reservat
                 raise ValueError('Pinned sample requires the original SSH worker')
             if not failed_hosts or 'local' in failed_hosts:
                 raise ValueError('No safe route for work that has not started')
+            inspection = probe_hosts(local, remaining_hosts, include_local=False) if remaining_hosts else None
             with admission(bool(remaining_hosts)):
-                available = []
-                if remaining_hosts:
-                    inspection = probe_hosts(local, remaining_hosts, include_local=False)
-                    available = available_workers(remaining_hosts, inspection, batch, prune=True)
+                available = available_workers(remaining_hosts, inspection, batch, prune=True) if inspection else []
+                if inspection:
                     retry['probe'] = inspection
-                route = plan(batch, local, available, budget, saving, dynamic)[0]
+                route = plan(batch, local_for_job(local, batch)[0], available, budget, saving, dynamic)[0]
                 reserve(route, reservations)
             retry['selected'] = public(route)
             log('Replan: ' + json.dumps(retry['selected'], ensure_ascii=False))
@@ -861,41 +1130,112 @@ def execute(root, job, selected, output, report, policy, sample_worker, reservat
     finished = [statuses[key] for key in sorted(statuses)]
     summary = {'directory': str(results), 'elapsed_seconds': round(time.monotonic() - start, 3),
                'selected': public(selected), 'jobs': finished, 'replans': replans}
-    if 'probe' in report:
-        summary['probe'] = report['probe']
+    summary['planning_seconds'] = report['planning_seconds']
+    summary['total_seconds'] = round(summary['planning_seconds'] + summary['elapsed_seconds'], 3)
+    if switch:
+        summary['switch'] = switch
+    for key in ('probe', 'notice', 'background_evaluation', 'remote_probe_seconds', 'remote_probe_reused'):
+        if key in report:
+            summary[key] = report[key]
     (results / 'summary.json').write_text(json.dumps(summary, ensure_ascii=False, indent=2) + '\n')
     print(json.dumps(summary, ensure_ascii=False), flush=True)
     return int(any(item['state'] != 'succeeded' for item in finished))
 
 
+def probe_candidates(job, local, hosts, budget, saving, dynamic, worker, local_route):
+    required = set(job['requires'])
+    eligible = [host for host in hosts if required <= set(host['tags']) and (worker is None or host['ssh'] == worker)]
+    if not eligible or worker or local_route is None:
+        return eligible, None
+    if any(not shard['local_seconds'] for shard in job['jobs']):
+        return [], None
+    # Use registered transfer rates and capacity ceilings, before incurring a live probe.
+    forecast = [{**host, 'slots': host.get('slots') or min(128, len(job['jobs']))} for host in eligible]
+    best = plan(job, local, forecast, budget, saving, dynamic,
+                probe_seconds=min(host['transfer_seconds'] for host in eligible))[0]
+    if best['mode'] == 'local':
+        return [], None
+    baseline = local_route['estimated_seconds']
+    benefit = baseline * (1 - saving) - best['estimated_seconds']
+    # Limit the time lost on an offline worker, even when the optimistic cloud estimate is very fast.
+    return eligible, min(benefit, baseline / 4)
+
+
+def observation_is_fresh(observation):
+    return observation is not None and 0 <= time.monotonic() - observation['measured_at'] <= PROBE_MAX_AGE_SECONDS
+
+
 def build_plan(manifest, config=None, allow_cloud=False, sample_worker=None, job_ids=(), check_hosts=False, *,
-               policy=None, reservations=None):
+               policy=None, reservations=None, first_check=False, start_local=False, planning=None, observation=None):
+    started = time.monotonic()
     root, job = read_job(manifest)
     if job_ids:
         missing = set(job_ids) - {item['id'] for item in job['jobs']}
         if missing:
             raise ValueError(f'Unknown job IDs: {sorted(missing)}')
         job['jobs'] = [item for item in job['jobs'] if item['id'] in job_ids]
-    local, hosts, budget, saving, dynamic = policy or read_profile(default_profile(config), allow_cloud)
+    policy = policy or read_profile(default_profile(config), allow_cloud)
+    local, configured, budget, saving, dynamic = policy
+    local, _, local_snapshot = local_for_job(local, job)
+    local_route = (schedule(job, [local], 'rolling') if set(job['requires']) <= set(local['tags']) else None)
+    hosts, probe_timeout = (probe_candidates(job, local, configured, budget, saving, dynamic, sample_worker, local_route)
+                            if allow_cloud else ([], None))
+    key = hashlib.sha256(json.dumps((job, policy, check_hosts, sample_worker, tuple(host['ssh'] for host in hosts)),
+                                   sort_keys=True).encode()).hexdigest() if hosts and (planning is not None or observation) else None
+    reuse = bool(key and observation_is_fresh(observation) and observation['key'] == key)
+    background = bool(start_local and hosts and local_route and sample_worker is None and job.get('restart_safe'))
+    if background and planning is not None:
+        planning.update(trial_aliases=tuple(host['ssh'] for host in hosts), probe_timeout=probe_timeout)
+    if background:
+        hosts = []
     running = reservations is not None
+    probe_start = time.monotonic()
+    if reuse and not background:
+        inspection = deepcopy(observation['inspection'])
+    else:
+        inspection = (probe_hosts(local, hosts, local_snapshot=None if check_hosts else local_snapshot,
+                                  timeout=probe_timeout) if hosts or check_hosts else None)
+    probe_seconds = (observation['seconds'] if reuse else time.monotonic() - probe_start) if hosts else 0
+    if planning is not None:
+        if reuse:
+            planning['observation'] = observation
+        elif hosts:
+            planning['observation'] = {'key': key, 'measured_at': probe_start, 'seconds': probe_seconds,
+                                       'inspection': deepcopy(inspection)}
     with admission(running and bool(hosts)):
-        inspection = probe_hosts(local, hosts) if hosts or check_hosts else None
-        if inspection:
+        observations = inspection['machines'] if inspection else []
+        if hosts:
             hosts = available_workers(hosts, inspection, job, prune=running)
         try:
             selected, candidates, baseline, estimated = plan(
-                job, local, hosts, budget, saving, dynamic, worker=sample_worker)
+                job, local, hosts, budget, saving, dynamic, worker=sample_worker, probe_seconds=probe_seconds)
         except ValueError as error:
             raise plan_error(error, inspection) from error
         if running:
             reserve(selected, reservations)
     baseline_seconds = baseline['estimated_seconds'] if baseline and estimated else None
+    cloud_seconds = probe_seconds if selected['mode'] != 'local' else 0
     report = {'selected': public(selected), 'candidates': [public(item) for item in candidates],
               'estimates_complete': estimated, 'local_baseline_seconds': baseline_seconds,
-              'estimated_saving': (1 - selected['estimated_seconds'] / baseline_seconds
+              'remote_probe_seconds': round(probe_seconds, 3),
+              'estimated_saving': (1 - (selected['estimated_seconds'] + cloud_seconds) / baseline_seconds
                                    if baseline_seconds else None)}
     if inspection:
         report['probe'] = inspection
+    if reuse and not background:
+        report['remote_probe_reused'] = True
+    if hosts or (allow_cloud and not configured and (first_check or not local_route)) or (
+            inspection and any(item['host'] != 'local' for item in observations)):
+        # Reuse the full probe for availability notices, without a separate SSH check.
+        try:
+            availability = check_availability(config, first_check=first_check, observations=observations)
+        except (OSError, ValueError, TypeError, KeyError):
+            availability = {}
+        if availability.get('notice'):
+            report['notice'] = availability['notice']
+    report['planning_seconds'] = round(time.monotonic() - started, 3)
+    if background:
+        report['background_evaluation'] = True
     return root, job, selected, report
 
 
@@ -939,7 +1279,7 @@ def main():
     parser.add_argument('--config', type=Path, help='Worker profile in JSON')
     parser.add_argument('--sample-worker', help='Pin an explicitly approved sample to an SSH alias for calibration')
     parser.add_argument('--allow-cloud', action='store_true', help='Consider configured SSH workers for declared files')
-    parser.add_argument('--check-hosts', action='store_true', help='Include a local probe even without cloud use (remote workers are always probed)')
+    parser.add_argument('--check-hosts', action='store_true', help='Include a full local hardware probe in the report')
     parser.add_argument('--first-check', action='store_true', help='Show availability on the first task of this session')
     parser.add_argument('--remote', action='store_true', help='Include configured SSH hosts in probe mode')
     parser.add_argument('--job', action='append', default=[], help='Restrict execution to this job ID, repeatable')
@@ -959,14 +1299,24 @@ def main():
             return 0
         if not args.manifest:
             parser.error('plan and run require a manifest')
+        started = time.monotonic()
         policy = read_profile(default_profile(args.config), args.allow_cloud)
+        observation = None
+        inherited_fd = os.environ.pop('CLOUD_COMPUTE_OBSERVATION_FD', None)
+        if inherited_fd is not None:
+            with os.fdopen(int(inherited_fd), encoding='utf-8') as handle:
+                observation = json.load(handle)
+        planning = {}
         with ExitStack() as reservations:
             root, job, selected, report = build_plan(
                 args.manifest, args.config, args.allow_cloud, args.sample_worker, args.job, args.check_hosts,
-                policy=policy, reservations=reservations if args.mode == 'run' else None)
+                policy=policy, reservations=reservations if args.mode == 'run' else None, first_check=args.first_check,
+                start_local=args.mode == 'run', planning=planning, observation=observation)
             if args.mode == 'run':
                 log('Plan: ' + json.dumps(report['selected'], ensure_ascii=False))
-                return execute(root, job, selected, args.output, report, policy, args.sample_worker, reservations)
+                report['planning_seconds'] = round(time.monotonic() - started, 3)
+                return execute(root, job, selected, args.output, report, policy, args.sample_worker, reservations,
+                               config=args.config, first_check=args.first_check, planning=planning)
         print(json.dumps(report, ensure_ascii=False, indent=2))
         return 0
     except (ValueError, OSError, KeyError, TypeError) as error:

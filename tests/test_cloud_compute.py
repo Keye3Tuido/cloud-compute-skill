@@ -67,6 +67,167 @@ class CloudComputeTests(unittest.TestCase):
         self.assertEqual((directory / 'a/result.txt').read_text(), 'done a')
         self.assertEqual(list(self.home.iterdir()), [])
 
+    def test_short_scan_plan_and_run_skip_ssh_with_cloud_allowed(self):
+        called = self.root / 'ssh-called'
+        self.simulate_ssh(f'touch "{called}"; exit 255')
+        self.job['jobs'] = [self.shard(name, seconds=.471) for name in 'abcd']
+        report = self.plan('--allow-cloud', '--check-hosts', '--first-check')
+        self.assertEqual(report['selected']['mode'], 'local')
+        self.assertNotIn('notice', report)
+        self.assertEqual(report['remote_probe_seconds'], 0)
+        result, directory = self.run_job('--allow-cloud')
+        self.assertEqual(json.loads(result.stdout)['selected']['mode'], 'local')
+        self.assertEqual((directory / 'd/result.txt').read_text(), 'done d')
+        self.assertFalse(called.exists())
+
+    def test_scan_baseline_accounts_for_local_parallelism_and_explicit_cap(self):
+        from unittest.mock import patch
+        from runtime.cloud_compute import build_plan
+
+        del self.profile['local_slots']
+        self.profile['hosts'][0]['setup_seconds'] = 30
+        called = self.root / 'ssh-called'
+        self.simulate_ssh(f'touch "{called}"; exit 255')
+        self.job['jobs'] = [self.shard(f'group-{index}', seconds=.471) for index in range(96)]
+        # Eight available cores, with only enough RAM for four concurrent shards.
+        hardware = {'visible_cpus': 12, 'cpu_quota': 8, 'memory_available_bytes': 4 << 30}
+        with patch('runtime.cloud_compute.host_probe.local_capacity', return_value=hardware):
+            for count, cap, expected_lanes, expected_seconds in (
+                (4, None, 4, .471), (96, None, 4, 11.304), (96, 2, 2, 22.608),
+            ):
+                with self.subTest(count=count, cap=cap):
+                    if cap is not None:
+                        self.profile['local_slots'] = cap
+                    self.invocation('plan')
+                    ids = [shard['id'] for shard in self.job['jobs'][:count]]
+                    report = build_plan(self.root / 'job.json', self.root / 'profile.json',
+                                        allow_cloud=cap is None, job_ids=ids)[3]
+                    self.assertAlmostEqual(report['local_baseline_seconds'], expected_seconds)
+                    self.assertEqual(len(report['selected']['lanes']), expected_lanes)
+        self.assertFalse(called.exists())
+
+    def test_fast_network_can_justify_cloud_below_the_old_cutoff(self):
+        self.job['jobs'][0]['local_seconds'] = 4
+        self.profile['hosts'][0].update(speedup=100, setup_seconds=0, transfer_seconds=.005)
+        report = self.plan('--allow-cloud')
+        self.assertEqual(report['selected']['mode'], 'remote')
+        self.assertGreater(report['remote_probe_seconds'], 0)
+        self.assertGreater(report['probe']['machines'][1]['ssh_seconds'], 0)
+
+    def test_large_declared_output_can_rule_out_probe_for_long_job(self):
+        called = self.root / 'ssh-called'
+        self.simulate_ssh(f'touch "{called}"; exit 255')
+        self.job['jobs'][0]['output_mb'] = 2000
+        self.profile['hosts'][0]['down_mbps'] = 10
+        self.assertEqual(self.plan('--allow-cloud')['selected']['mode'], 'local')
+        self.assertFalse(called.exists())
+
+    def test_restart_safe_keeps_finished_shard_and_switches_to_remote(self):
+        self.job.update(restart_safe=True, jobs=[self.shard('short', 1), self.shard('long', 16)])
+        self.profile['local_slots'] = 2
+        self.profile['hosts'][0].update(speedup=50, setup_seconds=0, transfer_seconds=.01)
+        self.simulate_ssh('export TEST_CLOUD=1; case "$command" in *"import platform"*) sleep .5;; esac')
+        with (self.root / 'script.py').open('a') as script:
+            script.write('import os, time\n'
+                         'if sys.argv[1] == "long" and "TEST_CLOUD" not in os.environ:\n'
+                         '    time.sleep(8)\n')
+        result, directory = self.run_job('--allow-cloud')
+        summary = json.loads(result.stdout)
+        self.assertEqual({job['id']: job['host'] for job in summary['jobs']}, {'short': 'local', 'long': 'demo'})
+        self.assertEqual((directory / 'long/result.txt').read_text(), 'done long')
+        self.assertEqual(summary['switch']['canceled'], ['long'])
+        self.assertLess(summary['total_seconds'], 5)
+
+    def test_finished_local_run_cancels_background_probe(self):
+        self.job['restart_safe'] = True
+        self.profile['hosts'][0].update(speedup=50, setup_seconds=0, transfer_seconds=.01)
+        self.simulate_ssh('sleep 8')
+        result, _ = self.run_job('--allow-cloud')
+        summary = json.loads(result.stdout)
+        self.assertEqual(summary['jobs'][0]['host'], 'local')
+        self.assertLess(summary['total_seconds'], 3)
+
+    def test_restart_safe_job_respects_local_only_policy(self):
+        self.job['restart_safe'] = True
+        called = self.root / 'ssh-called'
+        self.simulate_ssh(f'touch "{called}"; exit 255')
+        result, _ = self.run_job()
+        self.assertEqual(json.loads(result.stdout)['jobs'][0]['host'], 'local')
+        self.assertFalse(called.exists())
+
+    def test_probe_reuse_expires_and_detects_configuration_changes(self):
+        from unittest.mock import patch
+        from runtime.cloud_compute import build_plan
+
+        self.invocation('plan')
+        args = (self.root / 'job.json', self.root / 'profile.json', True)
+        machine = {'host': 'demo', 'reachable': True, 'visible_cpus': 2, 'memory_available_bytes': 4 << 30}
+        planning = {}
+        with patch('runtime.cloud_compute.probe_hosts', return_value={'machines': [machine]}) as probe:
+            build_plan(*args, planning=planning)
+            observation = planning['observation']
+            self.assertTrue(build_plan(*args, observation=observation)[3]['remote_probe_reused'])
+            build_plan(*args, observation={**observation, 'measured_at': time.monotonic() - 6})
+            self.profile['hosts'][0]['speedup'] = 20
+            self.invocation('plan')
+            build_plan(*args, observation=observation)
+            self.assertEqual(probe.call_count, 3)
+
+    def test_synchronous_probe_cannot_use_the_full_ssh_timeout_for_a_short_job(self):
+        self.job['jobs'][0].update(local_seconds=2, output_mb=0)
+        self.profile['hosts'][0].update(speedup=20, setup_seconds=0, transfer_seconds=.01)
+        self.simulate_ssh('sleep 3; exit 255')
+        result, directory = self.run_job('--allow-cloud')
+        summary = json.loads(result.stdout)
+        self.assertEqual(summary['jobs'][0]['host'], 'local')
+        self.assertEqual((directory / 'a/result.txt').read_text(), 'done a')
+        self.assertLess(summary['remote_probe_seconds'], 1)
+        self.assertEqual(summary['probe']['machines'][1]['failure_kind'], 'timeout')
+
+    def test_local_trial_finishes_when_parent_exits_with_a_child_holding_stdout(self):
+        from threading import Event
+        from runtime.cloud_compute import stream
+
+        argv = [sys.executable, '-u', '-c', 'import subprocess, sys; '
+                'subprocess.Popen([sys.executable, "-c", "import time; time.sleep(6)"]); '
+                'print("completed", flush=True)']
+        from unittest.mock import patch
+        started = time.monotonic()
+        with patch('runtime.cloud_compute.log') as log:
+            self.assertEqual(stream(argv, 'local/a', timeout=2, cancel=Event()), 0)
+        log.assert_called_once_with('[local/a] completed')
+        self.assertLess(time.monotonic() - started, 1.2)
+
+    def test_large_plan_reports_availability_without_a_second_ssh_probe(self):
+        called = self.root / 'ssh-called'
+        self.simulate_ssh(f'printf "hit\\n" >> "{called}"; exec /bin/sh -c "$command"')
+        report = self.plan('--allow-cloud', '--first-check')
+        self.assertEqual(report['selected']['mode'], 'remote')
+        self.assertIn('demo', report['notice'])
+        self.assertNotIn('notice', self.plan('--allow-cloud'))
+        self.assertEqual(called.read_text().splitlines(), ['hit', 'hit'])
+
+    def test_slow_probe_can_rule_out_a_marginal_cloud_gain(self):
+        from unittest.mock import patch
+        from runtime.cloud_compute import build_plan
+
+        self.job['jobs'][0]['local_seconds'] = 20
+        self.profile['hosts'][0].update(speedup=2, setup_seconds=5.3, transfer_seconds=.1)
+        self.invocation('plan')
+        def delayed_probe(*args, **kwargs):
+            time.sleep(1)
+            return {'machines': [{'host': 'demo', 'reachable': True, 'ssh_seconds': .1,
+                                  'visible_cpus': 2, 'memory_available_bytes': 4 << 30}]}
+        from runtime.cloud_compute import probe_hosts
+        def original_or_delayed(*args, **kwargs):
+            return delayed_probe() if args[1] else probe_hosts(*args, **kwargs)
+        with patch('runtime.cloud_compute.probe_hosts', new=original_or_delayed):
+            report = build_plan(self.root / 'job.json', self.root / 'profile.json', allow_cloud=True)[3]
+        remote = min(route['estimated_seconds'] for route in report['candidates'] if route['mode'] == 'remote')
+        self.assertLess(remote, 16)
+        self.assertGreater(remote + report['remote_probe_seconds'], 16)
+        self.assertEqual(report['selected']['mode'], 'local')
+
     def test_whole_remote_stages_and_returns_results(self):
         self.profile['hosts'][0]['compress'] = True
         (self.root / 'extra.dat').write_text('a' * 50)
@@ -411,6 +572,46 @@ class CloudComputeTests(unittest.TestCase):
         hardware['running_jobs'] = 1
         with self.assertRaisesRegex(ValueError, 'Concurrency limit reached: demo'):
             capacity()
+
+    def test_work_stealing_preserves_data_locality_and_only_moves_pending_work(self):
+        from unittest.mock import patch
+        from runtime.cloud_compute import RollingDispatch, read_job, read_profile
+
+        (self.root / 'input.dat').write_bytes(b'data')
+        self.job['jobs'] = [self.shard('first', 100), self.shard('large', 100), self.shard('small', 100)]
+        self.job['jobs'][1]['inputs'] = ['input.dat']
+        self.invocation('plan')
+        _, job = read_job(self.root / 'job.json')
+        local, (remote,), *_ = read_profile(self.root / 'profile.json', True)
+        remote.update(up_mbps=1, slots=1)
+        first, large, small = job['jobs']
+        large['input_bytes'] = 64_000_000
+        lanes = [{'host': local, 'jobs': [first, large, small]}, {'host': remote, 'jobs': []}]
+        with patch('runtime.cloud_compute.time.monotonic', return_value=0):
+            dispatch = RollingDispatch(job, lanes, budget=None, estimated_cost=0)
+            self.assertEqual(dispatch.claim(0)['id'], 'first')
+            self.assertEqual(dispatch.claim(1)['id'], 'small')
+            self.assertIsNone(dispatch.claim(1))
+            self.assertEqual(dispatch.claim(0)['id'], 'large')
+            self.assertIsNone(dispatch.claim(0))
+
+    def test_work_stealing_respects_estimated_cost_headroom(self):
+        from unittest.mock import patch
+        from runtime.cloud_compute import RollingDispatch, read_job, read_profile
+
+        self.job['jobs'] = [self.shard('first', 100), self.shard('second', 100)]
+        self.invocation('plan')
+        _, job = read_job(self.root / 'job.json')
+        local, (remote,), *_ = read_profile(self.root / 'profile.json', True)
+        lanes = [{'host': local, 'jobs': job['jobs']}, {'host': remote, 'jobs': []}]
+        with patch('runtime.cloud_compute.time.monotonic', return_value=0):
+            no_headroom = RollingDispatch(job, lanes, budget=1, estimated_cost=1)
+            self.assertIsNone(no_headroom.claim(1))
+            self.assertEqual(no_headroom.claim(0)['id'], 'first')
+            self.assertEqual(no_headroom.claim(0)['id'], 'second')
+            enough = RollingDispatch(job, lanes, budget=1, estimated_cost=0)
+            self.assertEqual(enough.claim(1)['id'], 'second')
+            self.assertGreater(enough.additional_cost, 0)
 
     def test_similar_machines_share_pending_work_without_duplicates(self):
         self.profile['dynamic'] = True

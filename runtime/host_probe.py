@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import platform
 import subprocess
+import sys
 import time
 
 
@@ -113,7 +114,44 @@ def running_workers():
     return jobs, reservations
 
 
-def collect():
+def linux_memory(memory_limits):
+    values = dict(line.split(':', 1) for line in read(Path('/proc/meminfo')).splitlines() if ':' in line)
+    total = positive_integer(values.get('MemTotal', '').strip().partition(' ')[0])
+    available = positive_integer(values.get('MemAvailable', '').strip().partition(' ')[0])
+    total = total * 1024 if total is not None else None
+    available = available * 1024 if available is not None else None
+    for limit, usage_path in memory_limits:
+        used = read(usage_path)
+        if used.isdigit():
+            free = max(0, limit - int(used))
+            available = free if available is None else min(available, free)
+    return total, available
+
+
+def local_capacity():
+    """Estimate local CPU and memory capacity without the full device inspection."""
+    cores = getattr(os, 'process_cpu_count', os.cpu_count)()
+    quota = memory = None
+    system = platform.system()
+    if system == 'Linux':
+        if hasattr(os, 'sched_getaffinity'):
+            cores = len(os.sched_getaffinity(0))
+        (quota, _), limits = linux_limits()
+        _, memory = linux_memory(limits)
+    elif system == 'Darwin':
+        cores = positive_integer(command('sysctl', '-n', 'hw.physicalcpu')) or cores
+        header, _, stats = command('vm_stat').partition('\n')
+        page_size = positive_integer(header.partition('page size of ')[2].split(' ', 1)[0])
+        if page_size is not None:
+            pages = dict(line.split(':', 1) for line in stats.splitlines() if ':' in line)
+            if 'Pages free' in pages:
+                memory = page_size * sum(positive_integer(pages.get(label, '').strip().rstrip('.')) or 0
+                                         for label in ('Pages free', 'Pages inactive', 'Pages speculative'))
+    return {'os': system, 'arch': platform.machine(), 'visible_cpus': cores, 'cpu_quota': quota,
+            'memory_available_bytes': memory}
+
+
+def collect(*, capacity_only=False, check_gpu=True):
     system = platform.system()
     logical = os.cpu_count()
     affinity = os.sched_getaffinity(0) if hasattr(os, 'sched_getaffinity') else None
@@ -130,26 +168,22 @@ def collect():
         cpu_labels = {f'cpu{index}' for index in affinity} if affinity else {'cpu'}
         first = linux_cpu_sample(usage_file, cpu_labels)
         started = time.monotonic()
-        info = read(Path('/proc/cpuinfo')).splitlines()
-        cpu = next((line.partition(':')[2].strip() for line in info if line.startswith('model name')), cpu)
-        for line in read(Path('/proc/meminfo')).splitlines():
-            if line.startswith('MemTotal:'):
-                memory = int(line.split()[1]) * 1024
-            if line.startswith('MemAvailable:'):
-                memory_available = int(line.split()[1]) * 1024
+        if not capacity_only:
+            info = read(Path('/proc/cpuinfo')).splitlines()
+            cpu = next((line.partition(':')[2].strip() for line in info if line.startswith('model name')), cpu)
+        memory, memory_available = linux_memory(memory_limits)
         memory_limit = min((limit for limit, _ in memory_limits), default=None)
-        for limit, usage_path in memory_limits:
-            used = read(usage_path)
-            if used.isdigit():
-                free = max(0, limit - int(used))
-                memory_available = free if memory_available is None else min(free, memory_available)
         running_jobs, reservations = running_workers()
         time.sleep(max(0, 0.10 - (time.monotonic() - started)))
         last = linux_cpu_sample(usage_file, cpu_labels)
         if first and last and last[0] > first[0]:
             capacity = (last[0] - first[0]) * (quota if usage_file else 1)
             cpu_usage = round(max(0, min(100, 100 * (last[1] - first[1]) / capacity)), 1)
-    if system == 'Darwin':
+    if system == 'Darwin' and capacity_only:
+        snapshot = local_capacity()
+        visible = snapshot['visible_cpus']
+        memory_available = snapshot['memory_available_bytes']
+    if system == 'Darwin' and not capacity_only:
         cpu = command('sysctl', '-n', 'machdep.cpu.brand_string') or cpu
         memory = positive_integer(command('sysctl', '-n', 'hw.memsize'))
         displays = command('system_profiler', 'SPDisplaysDataType', '-json')
@@ -159,8 +193,8 @@ def collect():
                             'cores': item.get('sppci_cores')})
         except ValueError:
             pass
-    output = command('nvidia-smi', '--query-gpu=name,memory.total,memory.used,utilization.gpu',
-                     '--format=csv,noheader,nounits')
+    output = (command('nvidia-smi', '--query-gpu=name,memory.total,memory.used,utilization.gpu',
+                      '--format=csv,noheader,nounits') if check_gpu else '')
     for line in output.splitlines():
         items = [part.strip() for part in line.split(',')]
         if len(items) == 4:
@@ -168,12 +202,12 @@ def collect():
             gpu.append({'name': name, 'vram_mib': positive_integer(vram),
                         'vram_used_mib': int(used) if used.isdigit() else None,
                         'utilization_percent': int(load) if load.isdigit() else None})
-    if output:
+    if output and not capacity_only:
         pids = command('nvidia-smi', '--query-compute-apps=pid', '--format=csv,noheader,nounits',
                        fallback=None)
         if pids is not None:
             gpu_processes = len({row.strip() for row in pids.splitlines() if row.strip().isdigit()})
-    if system == 'Linux':
+    if system == 'Linux' and check_gpu:
         for device in Path('/sys/class/drm').glob('card[0-9]*/device'):
             busy = read(device / 'gpu_busy_percent')
             total = positive_integer(read(device / 'mem_info_vram_total'))
@@ -193,4 +227,8 @@ def collect():
 
 
 if __name__ == '__main__':
-    print(json.dumps(collect()))
+    started = time.monotonic()
+    capacity_only = len(sys.argv) > 1 and sys.argv[1] == 'capacity-only'
+    hardware = collect(capacity_only=capacity_only, check_gpu=not capacity_only or sys.argv[2:] == ['gpu'])
+    hardware['collection_seconds'] = time.monotonic() - started
+    print(json.dumps(hardware))

@@ -1,7 +1,7 @@
 <!-- cloud-compute-skill:start -->
 ## 算力检查与执行评估
 
-1. 需要为耗时计算、编译或批量测试评估执行位置时，先用 `compute_check` 或共享入口 `cloud_compute.py check` 重读配置并探测已登记且获准的服务器。普通对话、文档工作和轻量本机检查跳过探测。用户主动查询可用性时按需检查。会话首次算力评估用 `first_check=true` 或 `--first-check`。只转述返回的 `notice` 一句，其余静默。无可用云算力或检查失败时继续可行的本机工作。
-2. 用 `compute_plan` 或 `plan` 比较本机、云端与分批的端到端耗时，计入资源余量、准备、传输、运行时间和费用。只拆分互不依赖的工作，按授权执行并核对产物。调用 `compute_submit` 前生成并保留一个 UUID 的 32 位小写十六进制 `request_id`。响应丢失时用同一 ID 查询 `compute_status`，或用原参数和原 ID 重试。探测、评估、提交和轮询全程静默。可以简报上一步的 `notice` 或需要用户处理的异常。
+1. 明显轻量或已在本机完成的检查直接继续。需要为实际待执行的耗时任务选路时，用 `compute_plan` 或 `cloud_compute.py plan`，先估本机并发和耗时，再按需探测获准服务器。确认分片可中断重跑且写入限于分片工作目录时，可在清单声明 `restart_safe: true`，直接用获准的 `compute_submit` 或 `run`，让执行与评估并行。会话首次算力评估传 `first_check=true` 或 `--first-check`，只转述结果中的 `notice` 一句。用户主动查询可用性时用 `compute_check` 或 `cloud_compute.py check`。
+2. 比较从启动到拿到结果的耗时，计入探测、准备、传输、计算与回传，并核对费用。只拆分互不依赖的工作，按授权执行并核对产物。调用 `compute_submit` 前生成并保留一个 UUID 的 32 位小写十六进制 `request_id`。响应丢失时用同一 ID 查询 `compute_status`，或用原参数和原 ID 重试。探测、评估、提交和轮询全程静默，可简报 `notice` 或需要用户处理的异常。
 3. 仅在用户明确要求配置时接入服务器。先读取现有记录，只补问必要连接信息。公钥安装与固定配置路径见 `~/.agents/skills/cloud-compute-skill/SKILL.md`。
 <!-- cloud-compute-skill:end -->
