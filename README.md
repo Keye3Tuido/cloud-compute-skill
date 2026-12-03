@@ -147,6 +147,10 @@ python3 ./cloud_compute.py run sample.json --allow-cloud --sample-worker my-comp
 
 程序比较本地并发、单台云端和混合分配。滚动分片被选中时，已就绪的本机和多台主机共享队列，空闲槽优先领取预计较长的未开始分片。每台主机只同步一次共享输入，分片传输可与其他槽的计算重叠。整批预传方案按原分配运行，适合一次传输更省时的输入。单个分片运行时应能从工作目录读取完整输入，需要边运行边接收输入的程序应切成可独立交付的微批次。缺少任一分片的本机耗时估计时，只会选择兼容的本地路线。预计费用用于选路，实例的租用、开关机、账单与中断恢复由平台和使用者处理。连接中断后，已下载的分片保留在本机。确认任务可以安全重跑后，使用 `run JOB.json --job ID` 或 MCP 的 `jobs` 参数仅执行失败片。远端 SSH 中断后的进度恢复由脚本或平台处理。
 
+## 版权与许可
+
+本项目采用 MIT 许可证。见 [LICENSE](LICENSE)。MCP 功能使用单独安装的 [MCP Python SDK](https://github.com/modelcontextprotocol/python-sdk/blob/main/LICENSE)，该 SDK 也采用 MIT 许可证。
+
 ## 开源项目参考
 
 - Lucid Workflow 的项目规则、共享 Skill 与标准 MCP 分层，为代理接入和权限说明提供了参考。参考 [Lucid Workflow](https://github.com/Keye3Tuido/lucid-workflow)。

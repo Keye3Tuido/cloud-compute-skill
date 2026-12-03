@@ -5,6 +5,8 @@ entry: "cloud_compute.py"
 files:
   - name: "AGENTS.md"
     purpose: "说明脚本运行决策、数据授权和结果核对"
+  - name: "LICENSE"
+    purpose: "声明本项目的版权归属和 MIT 许可条款"
   - name: "README.md"
     purpose: "说明代理接入、权限、任务输入与性能校准"
   - name: "SKILL.md"
