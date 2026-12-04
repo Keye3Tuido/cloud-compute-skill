@@ -63,6 +63,7 @@ REQUIRE_PYTHON = ('command -v python3 >/dev/null || { for candidate in ' + ' '.j
 GPU_TAGS = {'cuda', 'gpu', 'rocm'}
 GPU_BACKENDS = {'cuda', 'metal'}
 CUDA_ENV = ['CLOUD_COMPUTE_BACKEND=cuda', 'CLOUD_COMPUTE_CUDA_DEVICE=0']
+CUDA_PATH = host_probe.CUDA_PATH
 BACKEND_REPORT = '.cloud-compute-backend'
 DOWNLOAD_PREFIX_MISMATCH = 73
 
@@ -1554,7 +1555,8 @@ def measure_workload(host, root, job, timeout, stop):
     environment = ['env', *CUDA_ENV] if 'cuda' in job['requires'] else []
     worker = shlex.join([*environment, 'python3', '-c', CALIBRATION_WORKER, WORKER, str(command_timeout),
                          json.dumps(sample['argv'])])
-    command = (f'workspace=$(mktemp -d {workspace_template(host)}) || exit 1; '
+    command = ((CUDA_PATH if 'cuda' in job['requires'] else '') +
+               f'workspace=$(mktemp -d {workspace_template(host)}) || exit 1; '
                "trap 'rm -rf -- \"$workspace\"' EXIT; cd \"$workspace\" && tar -xf - && " + worker)
     with tempfile.TemporaryFile() as data:
         with tarfile.open(fileobj=data, mode='w') as archive:
@@ -1841,6 +1843,7 @@ def run_shard(host, root, shared, shard, mode, remote, local, results, reservati
         target = results / name
         if remote:
             work = f'{remote}/jobs/{name}'
+            toolkit = CUDA_PATH if expected_backend == 'cuda' else ''
             if mode == 'rolling':
                 stage = 'upload'
                 upload(host, root, work, shard_inputs(shard), cancel=cancel)
@@ -1851,7 +1854,7 @@ def run_shard(host, root, shared, shard, mode, remote, local, results, reservati
             command_start = time.monotonic()
             if cancel is not None:
                 environment.append('CLOUD_COMPUTE_CANCEL_ON_DISCONNECT=1')
-                command = remote_cd(work, 'cp -R ../../base/. . && ' + shlex.join([*environment, *worker]))
+                command = toolkit + remote_cd(work, 'cp -R ../../base/. . && ' + shlex.join([*environment, *worker]))
                 status['exit_code'] = stream(ssh_argv(host, command), prefix, completion=completion,
                                              timeout=command_timeout, cancel=cancel)
             else:
@@ -1860,7 +1863,7 @@ def run_shard(host, root, shared, shard, mode, remote, local, results, reservati
                 record_json(note, {'host': host['ssh'], 'workspace': work, 'token': completion,
                                    'outputs': shard['outputs'], 'requested_backend':
                                    ('cuda' if cuda else 'cpu') if shard.get('report_backend') else None})
-                command = remote_cd(work, 'exec ' + shlex.join(['python3', '-u', '-c', WATCH_REMOTE,
+                command = toolkit + remote_cd(work, 'exec ' + shlex.join(['python3', '-u', '-c', WATCH_REMOTE,
                     completion, REMOTE_SUPERVISOR, json.dumps([*environment, *worker])]))
 
                 def watch(attempt, connection):

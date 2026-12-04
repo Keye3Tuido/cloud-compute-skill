@@ -82,6 +82,26 @@ class HostAdminTests(unittest.TestCase):
         self.assertEqual(report['missing'], ['python3', 'uv'])
         self.assertEqual(ssh.call_count, 1)
 
+    def test_inspect_checks_tools_with_the_cuda_toolkit_on_path(self):
+        response = subprocess.CompletedProcess([], 0, '\n'.join([
+            'Linux', 'x86_64', 'actual-name', '1', '-', *['1'] * len(host_admin.RUNNER_COMMANDS)]), '')
+        with patch.object(host_admin, 'remote', return_value=response) as remote:
+            report = host_admin.inspect_host('new-box', ['nvcc'])
+        self.assertTrue(remote.call_args_list[0].args[1].startswith(host_admin.host_probe.CUDA_PATH))
+        self.assertNotIn('nvcc', report['missing'])
+
+    def test_cuda_path_adds_an_installed_toolkit_only_when_nvcc_is_missing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            toolkit = Path(directory) / 'cuda' / 'bin'
+            toolkit.mkdir(parents=True)
+            (toolkit / 'nvcc').write_text('#!/bin/sh\n')
+            (toolkit / 'nvcc').chmod(0o755)
+            snippet = host_admin.host_probe.CUDA_PATH.replace('/usr/local/cuda/bin', str(toolkit))
+            run = lambda path: subprocess.run(['/bin/sh', '-c', snippet + 'command -v nvcc; echo "$CUDA_HOME"'],
+                                              capture_output=True, text=True, env={'PATH': path}).stdout.split()
+            self.assertEqual(run('/usr/bin:/bin'), [str(toolkit / 'nvcc'), str(toolkit.parent)])
+            self.assertEqual(run(f'{toolkit}:/usr/bin:/bin'), [str(toolkit / 'nvcc')])
+
     def test_inspect_uses_conda_to_probe_hardware_without_changing_runner_requirements(self):
         python = '/root/miniconda3/bin/python3'
         response = subprocess.CompletedProcess([], 0, '\n'.join([

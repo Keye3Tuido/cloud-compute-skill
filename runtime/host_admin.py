@@ -145,7 +145,8 @@ def inspect_host(name, required=(), work_root=None):
                                   or any(char in work_root for char in '\0\r\n')):
         raise ValueError('work_root must be an absolute remote directory')
     root = '"$HOME"' if work_root is None else shlex.quote(work_root)
-    statement = f'uname -s; uname -m; uname -n; if [ -d {root} ] && [ -w {root} ]; then echo 1; else echo 0; fi; '
+    # Check tools in the same PATH that CUDA jobs get.
+    statement = host_probe.CUDA_PATH + f'uname -s; uname -m; uname -n; if [ -d {root} ] && [ -w {root} ]; then echo 1; else echo 0; fi; '
     statement += ('if command -v python3 >/dev/null 2>&1; then echo python3; else '
                   'for python in "$HOME/miniconda3/bin/python3" "$HOME/anaconda3/bin/python3" '
                   '"$HOME/miniforge3/bin/python3" /opt/conda/bin/python3; do '

@@ -210,7 +210,7 @@ python3 ./cloud_compute.py run job.json --allow-cloud
 
 结果中的 `cuda_measurement` 记录参与测速的主机和每秒本机耗时对应的 GPU 耗时，`switch.backend` 记录切换后的后端，路线含 CUDA 分片时 `backend` 为 `mixed`。CUDA 探测结果写入 `cuda_hosts`，可用性通知只报告登记和连接状态。
 
-脚本按 `CLOUD_COMPUTE_BACKEND` 选择实现。CPU 路径用 `CLOUD_COMPUTE_CPU_THREADS` 设置线程池或进程池的上限，并在清单的 `resources.cpu_cores` 声明每片核数。CUDA 路径读取 `CLOUD_COMPUTE_CUDA_DEVICE` 选择当前进程可见的设备，运行实际计算并核对结果。成功后将 `cpu` 或 `cuda` 写到 `CLOUD_COMPUTE_BACKEND_REPORT` 指定的文件。执行器检查报告与调度一致。用同一输入比较两个后端的产物。仅支持 CUDA 的现有脚本仍可声明 `"requires": ["cuda"]`。
+脚本按 `CLOUD_COMPUTE_BACKEND` 选择实现。CPU 路径用 `CLOUD_COMPUTE_CPU_THREADS` 设置线程池或进程池的上限，并在清单的 `resources.cpu_cores` 声明每片核数。CUDA 路径读取 `CLOUD_COMPUTE_CUDA_DEVICE` 选择当前进程可见的设备，运行实际计算并核对结果。成功后将 `cpu` 或 `cuda` 写到 `CLOUD_COMPUTE_BACKEND_REPORT` 指定的文件。远端 CUDA 分片和 `hosts inspect` 在 `PATH` 找不到 `nvcc` 时，会把 `/usr/local/cuda/bin`、`/usr/local/cuda-*/bin` 或 `/opt/cuda/bin` 中第一个装有 `nvcc` 的目录追加到 `PATH`，并设置 `CUDA_HOME`，脚本可直接调用 `nvcc`。执行器检查报告与调度一致。用同一输入比较两个后端的产物。仅支持 CUDA 的现有脚本仍可声明 `"requires": ["cuda"]`。
 
 自动后端清单中，`local_seconds` 和 `worker_seconds` 分别填写 CPU 的本机与远端分片估时，`cuda_local_seconds` 和 `cuda_worker_seconds` 对应 CUDA 路径。每台远端机器的实测分片时间覆盖通用算力比。缺少 CUDA 本机估时时，CPU 本机时间只用于临时选路参考，报告标记 `cuda_local_reference_provisional`。
 

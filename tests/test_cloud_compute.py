@@ -1221,6 +1221,23 @@ class CloudComputeTests(unittest.TestCase):
         self.assertEqual(status['state'], 'succeeded')
         self.assertEqual((Path(status['outputs']) / 'result.txt').read_text(), 'cuda:0')
 
+    def test_remote_cuda_shard_adds_the_cuda_toolkit_to_path(self):
+        from unittest.mock import patch
+        import threading
+        from runtime.cloud_compute import CUDA_PATH, run_shard
+
+        host = {'ssh': 'gpu-box', 'operation_timeout': 5}
+        shard = {'id': 'one', 'argv': ['python3', 'script.py'], 'inputs': [], 'outputs': [],
+                 'timeout_seconds': 10}
+        for cuda in (True, False):
+            with (patch('runtime.cloud_compute.upload'),
+                  patch('runtime.cloud_compute.stream', return_value=0) as stream):
+                status = run_shard(host, self.root, [], shard, 'rolling', '/remote', None,
+                                   self.root / f'results-{cuda}', cancel=threading.Event(), cuda=cuda)
+            self.assertEqual(status['state'], 'succeeded')
+            command = stream.call_args.args[0][-1]
+            self.assertEqual(command.startswith(CUDA_PATH), cuda)
+
     def test_cuda_job_does_not_use_local_when_total_vram_is_insufficient(self):
         from unittest.mock import patch
         from runtime.cloud_compute import build_plan

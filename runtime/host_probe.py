@@ -10,6 +10,10 @@ import time
 
 
 WORKER_MARKER = "cloud-compute-skill-worker"
+# Non-interactive SSH shells often omit the CUDA toolkit; add the first installed one so nvcc resolves.
+CUDA_PATH = ('command -v nvcc >/dev/null 2>&1 || for cuda_bin in /usr/local/cuda/bin /usr/local/cuda-*/bin '
+             '/opt/cuda/bin; do if [ -x "$cuda_bin/nvcc" ]; then PATH="$PATH:$cuda_bin"; '
+             'CUDA_HOME="${cuda_bin%/bin}"; export PATH CUDA_HOME; break; fi; done; ')
 CUDA_PROBE = '''
 import ctypes
 
