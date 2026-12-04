@@ -9,10 +9,12 @@ description: 为耗时脚本、编译和批量测试评估本机与 SSH 算力�
 
 | 场景 | 操作 |
 | --- | --- |
-| 规划与执行 | 对实际待执行的耗时任务用工作区相对清单调用 `compute_plan`。可中断重跑的分片按清单约定用提交入口同时启动本机计算和评估。会话首次评估传 `first_check=true`。按授权用 `compute_submit` 或 `run`，再核对状态和产物。提交前生成并保存 `request_id`，响应丢失时用原 ID 查询或重试。见 [任务清单](README.md#执行现有脚本)。 |
-| 显式查询 | 用户主动查询可用性时用 `compute_check` 或 `cloud_compute.py check`。用 `compute_probe` 查询工作区或查看硬件。只在结果含 `notice` 时提示一句。 |
+| 规划与执行 | 实际执行耗时任务时，按授权用工作区相对清单直接调用 `compute_submit`，由服务负责探测、校准、选路和执行。宿主只接入命令行时用 `run`。仅预览时用 `compute_plan`。会话首次评估传 `first_check=true`。执行后核对状态和产物。提交前生成并保存 `request_id`，响应丢失时用原 ID 查询或重试。见 [任务清单](README.md#执行现有脚本)。 |
+| 显式查询 | 用户主动查询可用性时用 `compute_check` 或 `cloud_compute.py check`。用 `compute_probe` 查询工作区或查看硬件。只在结果含 `notice` 时提示一句。运行时读取 `cuda_hosts`，静默选择后端。 |
 | 配置或管理服务器 | 按下列规则决定打开本机面板，还是为用户代办。 |
 | 安装、更新与排障 | 每个会话首次使用已安装版本时运行 `update_skill.py apply`。发现新版本并切换后重读本文件。按 [接入代理](README.md#接入代理) 和 [MCP 排障](README.md#mcp-排障) 核对工具与权限。 |
+
+新写可并行的耗时计算脚本时，交付多核 CPU 路径，并为可交给 GPU 的计算实现 CUDA 路径。用 `backend: auto` 让服务选择，按相同输入校验产物。对可拆分的任务，明确声明独立分片、依赖关系和上游产物。详见 [后端与任务依赖](README.md#为新脚本选择多核-cpu-或-cuda)。
 
 ## 查看服务器或接入
 

@@ -2,7 +2,7 @@
 """Plan and run independent, explicitly staged jobs on local or SSH workers."""
 
 import argparse
-from collections import deque
+from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import ExitStack, contextmanager
 from copy import deepcopy
@@ -37,16 +37,32 @@ SSH = ['ssh', '-T', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes',
        '-o', 'ConnectTimeout=10', '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=2']
 LOCAL = {'ssh': 'local', 'speedup': 1, 'price_per_hour': 0}
 SSH_PROBE_TIMEOUT_SECONDS = 15
+PROBE_MAX_AGE_SECONDS = 5
+FASTEST_MAX_STATES = 4096
+FASTEST_MAX_SHARDS = 32
 NETWORK_SAMPLE_BYTES = 256 * 1024
 NETWORK_SAMPLE_TIMEOUT_SECONDS = 4
-PROBE_MAX_AGE_SECONDS = 5
+NETWORK_HISTORY_SECONDS = 120
+CALIBRATION_MAX_BYTES = 1024 * 1024
+CALIBRATION_MAX_SECONDS = 10
 GPU_TAGS = {'cuda', 'gpu', 'rocm'}
+CUDA_ENV = ['CLOUD_COMPUTE_BACKEND=cuda', 'CLOUD_COMPUTE_CUDA_DEVICE=0']
+BACKEND_REPORT = '.cloud-compute-backend'
 
 # The worker times out the command even if the client loses its connection.
 WORKER = '''
-import json, os, signal, subprocess, sys
+import json, os, signal, subprocess, sys, threading
 with subprocess.Popen(json.loads(sys.argv[2]), stdin=subprocess.DEVNULL,
                       start_new_session=True) as child:
+    if os.environ.pop('CLOUD_COMPUTE_CANCEL_ON_DISCONNECT', None):
+        def watch_connection():
+            os.read(0, 1)
+            if child.poll() is None:
+                try:
+                    os.killpg(child.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+        threading.Thread(target=watch_connection, daemon=True).start()
     try:
         status = child.wait(float(sys.argv[1]))
     except subprocess.TimeoutExpired:
@@ -61,6 +77,31 @@ if len(sys.argv) > 3:
     print('\\n' + sys.argv[3] + ':' + str(status), flush=True)
 sys.exit(status)
 '''
+
+RUN_STEPS = '''
+import json, subprocess, sys
+for index, command in enumerate(json.loads(sys.argv[1]), 1):
+    try:
+        status = subprocess.run(command, stdin=subprocess.DEVNULL).returncode
+    except FileNotFoundError as error:
+        print(f'Step {index}: {error}', file=sys.stderr, flush=True)
+        sys.exit(127)
+    except OSError as error:
+        print(f'Step {index}: {error}', file=sys.stderr, flush=True)
+        sys.exit(126)
+    if status:
+        print(f'Step {index} failed with exit status {status}', file=sys.stderr, flush=True)
+        sys.exit(128 - status if status < 0 else status)
+'''
+
+CALIBRATION_WORKER = """
+# CLOUD_COMPUTE_CALIBRATION
+import subprocess, sys, time
+started = time.monotonic()
+subprocess.run([sys.executable, '-c', *sys.argv[1:]], check=True,
+               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+print(time.monotonic() - started)
+"""
 
 PACK_OUTPUT = '''
 import json, pathlib, sys, tarfile
@@ -110,15 +151,58 @@ def file_bytes(root, files):
     return sum(regular(root, name).stat().st_size + 512 for name in files)
 
 
+def task_stages(shards):
+    """Group declared independent steps and reject invalid dependency graphs."""
+    remaining = {shard['id']: len(shard['depends_on']) for shard in shards}
+    dependents = {name: [] for name in remaining}
+    index = {shard['id']: order for order, shard in enumerate(shards)}
+    for shard in shards:
+        for parent in shard['depends_on']:
+            dependents[parent].append(shard['id'])
+    ready = [name for name, count in remaining.items() if not count]
+    stages = []
+    while ready:
+        stages.append([shards[index[name]] for name in ready])
+        next_ready = []
+        for name in ready:
+            for dependent in dependents[name]:
+                remaining[dependent] -= 1
+                if remaining[dependent] == 0:
+                    next_ready.append(dependent)
+        ready = sorted(next_ready, key=index.__getitem__)
+    blocked = [name for name, count in remaining.items() if count]
+    if blocked:
+        raise ValueError(f'Dependency cycle involving: {", ".join(blocked)}')
+    return stages
+
+
+def task_structure(stages):
+    finish = {}
+    for stage in stages:
+        for shard in stage:
+            finish[shard['id']] = shard['local_seconds'] + max(
+                (finish[name] for name in shard['depends_on']), default=0)
+    return {'kind': 'dependent' if len(stages) > 1 else 'independent' if len(stages[0]) > 1 else 'single',
+            'stages': [[shard['id'] for shard in stage] for stage in stages],
+            'maximum_stage_width': max(map(len, stages)),
+            'local_critical_path_seconds': (max(finish.values()) if
+                all(shard['local_seconds'] > 0 for stage in stages for shard in stage) else None)}
+
+
 def read_job(manifest):
     root = manifest.resolve().parent
     job = json.loads(manifest.read_text())
     # Older versions used this name for internal execution state. Never accept it from a manifest.
     job.pop('_probe_hosts', None)
+    job.pop('_stages', None)
     shared = paths(job.get('shared', []), 'shared')
     job['shared'] = shared
     job['shared_bytes'] = file_bytes(root, shared)
     job['requires'] = strings(job.get('requires', []), 'requires')
+    if job.get('backend') not in (None, 'auto'):
+        raise ValueError('backend must be auto when supplied')
+    if job.get('optimize', 'balanced') not in ('balanced', 'fastest'):
+        raise ValueError('optimize must be balanced or fastest')
     if type(job.get('restart_safe', False)) is not bool:
         raise ValueError('restart_safe must be true or false')
     resources = job.get('resources', {})
@@ -133,22 +217,80 @@ def read_job(manifest):
     if not isinstance(job.get('jobs'), list) or not job['jobs']:
         raise ValueError('jobs must contain at least one job')
     for shard in job['jobs']:
+        shard.pop('_input_sources', None)
+        shard.pop('report_backend', None)
+        if shard.get('backend') is not None and (job.get('backend') != 'auto' or
+                shard['backend'] != 'cpu' or 'cuda' in job['requires']):
+            raise ValueError('A job step may select backend=cpu only in an automatic backend manifest without requires=cuda')
         name = shard['id']
         if not isinstance(name, str) or not ID.fullmatch(name) or name in seen or name == 'summary.json':
             raise ValueError(f'Invalid or duplicate job id: {name}')
         seen.add(name)
-        if not strings(shard['argv'], 'argv') or not shard['argv'][0]:
+        if 'steps' in shard:
+            if 'argv' in shard or not isinstance(shard['steps'], list) or not shard['steps']:
+                raise ValueError(f'steps requires a nonempty list of commands and replaces argv: {name}')
+            for step in shard['steps']:
+                if not strings(step, 'steps command') or not step[0]:
+                    raise ValueError(f'steps contains an empty command: {name}')
+        elif not strings(shard.get('argv'), 'argv') or not shard['argv'][0]:
             raise ValueError(f'argv is empty: {name}')
         shard['inputs'] = paths(shard.get('inputs', []), 'inputs')
         paths(shared + shard['inputs'], 'combined inputs')
         shard['input_bytes'] = file_bytes(root, shard['inputs'])
         shard['outputs'] = paths(shard.get('outputs', []), 'outputs')
+        shard['depends_on'] = list(dict.fromkeys(strings(shard.get('depends_on', []), 'depends_on')))
+        imported = shard.get('from_jobs', {})
+        if not isinstance(imported, dict) or any(
+                not isinstance(ref, list) or len(ref) != 2 or not all(isinstance(item, str) for item in ref)
+                for ref in imported.values()):
+            raise ValueError('from_jobs maps input paths to [job_id, output_path]')
+        paths(shared + shard['inputs'] + list(imported), 'combined inputs')
+        shard['from_jobs'] = imported
+        if job.get('backend') == 'auto':
+            paths([*shared, *shard['inputs'], *imported, BACKEND_REPORT], 'backend report inputs')
+            shard['outputs'] = paths([*shard['outputs'], BACKEND_REPORT], 'backend report outputs')
+            shard['report_backend'] = True
         shard['local_seconds'] = number(shard.get('local_seconds', 0), 'local_seconds')
+        if 'cuda_local_seconds' in shard:
+            shard['cuda_local_seconds'] = number(shard['cuda_local_seconds'], 'cuda_local_seconds', .000001)
+        for field in ('worker_seconds', 'cuda_worker_seconds'):
+            measured = shard.get(field, {})
+            if not isinstance(measured, dict) or any(not ID.fullmatch(alias) or alias == 'local' for alias in measured):
+                raise ValueError(f'{field} must map SSH aliases to estimated command seconds')
+            shard[field] = {alias: number(seconds, f'{field}.{alias}', .000001)
+                            for alias, seconds in measured.items()}
         shard['output_bytes'] = number(shard.get('output_mb', 0), 'output_mb') * 1_000_000
         if shard['outputs'] and 'output_mb' not in shard:
             # Small text results can use this default. Large artifacts need an estimate.
             shard['output_bytes'] = 1_000_000
         shard['timeout_seconds'] = number(shard.get('timeout_seconds', max(1800, 2 * shard['local_seconds'])), 'timeout_seconds', 1)
+    by_id = {shard['id']: shard for shard in job['jobs']}
+    for shard in job['jobs']:
+        for parent, output in shard['from_jobs'].values():
+            if parent not in by_id or output not in by_id[parent]['outputs'] or output == BACKEND_REPORT:
+                raise ValueError(f'Undeclared producer output: {parent}/{output}')
+            if parent not in shard['depends_on']:
+                shard['depends_on'].append(parent)
+        if set(shard['depends_on']) - by_id.keys():
+            raise ValueError(f'Unknown dependency for: {shard["id"]}')
+    task_stages(job['jobs'])
+    if 'calibration' in job:
+        sample = job['calibration']
+        if not isinstance(sample, dict) or sample.keys() - {'argv', 'inputs', 'local_seconds', 'timeout_seconds'}:
+            raise ValueError('calibration must contain only argv, inputs, local_seconds and timeout_seconds')
+        if job.get('optimize') != 'fastest' or not job.get('restart_safe'):
+            raise ValueError('calibration requires optimize=fastest and restart_safe=true')
+        if not strings(sample.get('argv'), 'calibration.argv') or not sample['argv'][0]:
+            raise ValueError('calibration.argv is empty')
+        sample['inputs'] = paths(sample.get('inputs', []), 'calibration.inputs')
+        paths(shared + sample['inputs'], 'calibration combined inputs')
+        sample['bytes'] = job['shared_bytes'] + file_bytes(root, sample['inputs'])
+        if sample['bytes'] > CALIBRATION_MAX_BYTES:
+            raise ValueError('calibration input, including shared files, must fit in 1 MiB')
+        sample['local_seconds'] = number(sample.get('local_seconds'), 'calibration.local_seconds', .000001)
+        sample['timeout_seconds'] = number(sample.get('timeout_seconds'), 'calibration.timeout_seconds', 1)
+        if sample['timeout_seconds'] > CALIBRATION_MAX_SECONDS:
+            raise ValueError('calibration.timeout_seconds must be at most 10')
     return root, job
 
 
@@ -210,6 +352,9 @@ def transfer(host, size, direction, concurrency=1):
 
 
 def compute_seconds(host, job):
+    calibrated = job.get('worker_seconds', {}).get(host['ssh'])
+    if calibrated is not None:
+        return calibrated
     return job['local_seconds'] / host['speedup']
 
 
@@ -225,23 +370,87 @@ def overhead(host, shard, mode, concurrency):
     return max(host['transfer_seconds'], host.get('ssh_seconds', 0)) + upload + download
 
 
-def schedule(job, hosts, mode):
+def shard_transfers_fit(host, shard, mode, concurrency):
+    if host['ssh'] == 'local':
+        return True
+    limit = host['operation_timeout']
+    return (not shard['inputs'] or mode == 'bulk' or
+            transfer(host, shard['input_bytes'], 'up', concurrency) < limit) and (
+            not shard['outputs'] or transfer(host, shard['output_bytes'], 'down', concurrency) < limit)
+
+
+def transfer_slot_limit(job, host, mode):
+    ceiling = min(host['slots'], len(job['jobs']))
+    if host['ssh'] == 'local' or ceiling <= 1:
+        return ceiling
+    # Shards impossible even in isolation may still run on a different host.
+    eligible = [shard for shard in job['jobs'] if command_fits(host, shard)
+                and shard_transfers_fit(host, shard, mode, 1)]
+    largest = {'inputs': mode == 'rolling' and any(shard['inputs'] for shard in eligible),
+               'outputs': any(shard['outputs'] for shard in eligible),
+               'input_bytes': max((shard['input_bytes'] for shard in eligible if shard['inputs']), default=0),
+               'output_bytes': max((shard['output_bytes'] for shard in eligible if shard['outputs']), default=0)}
+    low, high = 1, ceiling
+    while low < high:
+        middle = (low + high + 1) // 2
+        if shard_transfers_fit(host, largest, mode, middle):
+            low = middle
+        else:
+            high = middle - 1
+    return low
+
+
+def transfer_layouts(job, hosts, modes):
+    for mode in modes:
+        yield hosts, mode
+        limits = [transfer_slot_limit(job, host, mode) for host in hosts]
+        # Keep full concurrency as a candidate, especially when shards differ in size.
+        full = [min(host['slots'], len(job['jobs'])) for host in hosts]
+        if limits != full:
+            yield [{**host, 'slots': limit} for host, limit in zip(hosts, limits)], mode
+        # Seed the bounded search with a full-bandwidth route as well as full concurrency.
+        if any(shard['output_bytes'] or (mode == 'rolling' and shard['input_bytes']) for shard in job['jobs']):
+            serial = [1 if host['ssh'] != 'local' else limit for host, limit in zip(hosts, full)]
+            if serial != full and serial != limits:
+                yield [{**host, 'slots': limit} for host, limit in zip(hosts, serial)], mode
+
+
+def worker_startup(host, job):
+    if host['ssh'] == 'local':
+        return 0
+    return host['setup_seconds'] + (transfer(host, job['shared_bytes'], 'up') if job['shared'] else 0)
+
+
+def schedule_layout(job, hosts):
     lanes = [{'host': host, 'jobs': [], 'work': 0} for host in hosts
              for _ in range(min(host['slots'], len(job['jobs'])))]
     concurrency = {host['ssh']: min(host['slots'], len(job['jobs'])) for host in hosts}
-    initial = {host['ssh']: (host['setup_seconds'] + transfer(host, job['shared_bytes'], 'up')
-                            if host['ssh'] != 'local' else 0) for host in hosts}
+    initial = {host['ssh']: worker_startup(host, job) for host in hosts}
+    return lanes, concurrency, initial
+
+
+def bulk_upload_overhead(host, job, input_bytes):
+    """Increment over the shared upload already counted in the startup cost."""
+    if not input_bytes:
+        return 0
+    shared = transfer(host, job['shared_bytes'], 'up') if job['shared'] else 0
+    return transfer(host, job['shared_bytes'] + input_bytes, 'up') - shared
+
+
+def schedule(job, hosts, mode):
+    lanes, concurrency, initial = schedule_layout(job, hosts)
     staged = {host['ssh']: 0 for host in hosts}
     for shard in sorted(job['jobs'], key=lambda shard: -shard['local_seconds']):
         def finish(lane):
             host = lane['host']
             name = host['ssh']
             bulk = 0
-            if name != 'local' and mode == 'bulk' and staged[name] + shard['input_bytes']:
-                bulk = transfer(host, staged[name] + shard['input_bytes'], 'up')
+            if name != 'local' and mode == 'bulk':
+                bulk = bulk_upload_overhead(host, job, staged[name] + shard['input_bytes'])
             return initial[name] + bulk + lane['work'] + compute_seconds(host, shard) + overhead(host, shard, mode, concurrency[name])
 
-        lane = min((lane for lane in lanes if command_fits(lane['host'], shard)),
+        lane = min((lane for lane in lanes if command_fits(lane['host'], shard) and
+                    shard_transfers_fit(lane['host'], shard, mode, concurrency[lane['host']['ssh']])),
                    key=finish, default=None)
         if lane is None:
             return None
@@ -249,14 +458,21 @@ def schedule(job, hosts, mode):
         lane['jobs'].append(shard)
         lane['work'] += compute_seconds(shard_host, shard) + overhead(shard_host, shard, mode, concurrency[shard_host['ssh']])
         staged[shard_host['ssh']] += shard['input_bytes']
+    return summarize_schedule(job, hosts, mode, lanes, initial, staged)
+
+
+def summarize_schedule(job, hosts, mode, lanes, initial, staged):
     lanes = [lane for lane in lanes if lane['jobs']]
+    concurrency = Counter(lane['host']['ssh'] for lane in lanes)
     end = {}
     result_bytes = dict.fromkeys(initial, 0)
     for lane in lanes:
         host = lane['host']
         name = host['ssh']
-        bulk = transfer(host, staged[name], 'up') if name != 'local' and mode == 'bulk' and staged[name] else 0
-        end[name] = max(end.get(name, 0), initial[name] + bulk + lane['work'])
+        bulk = bulk_upload_overhead(host, job, staged[name]) if name != 'local' and mode == 'bulk' else 0
+        work = sum(compute_seconds(host, shard) + overhead(host, shard, mode, concurrency[name])
+                   for shard in lane['jobs'])
+        end[name] = max(end.get(name, 0), initial[name] + bulk + work)
         result_bytes[name] += sum(shard['output_bytes'] for shard in lane['jobs'] if shard['outputs'])
     remote_names = set(end) - {'local'}
     selected_mode = 'local' if not remote_names else 'split' if len(end) > 1 else 'remote'
@@ -273,15 +489,11 @@ def schedule(job, hosts, mode):
             upload_bytes = job['shared_bytes'] + (staged[name] if mode == 'bulk' else 0)
             assigned = [shard for lane in lanes if lane['host']['ssh'] == name for shard in lane['jobs']]
 
-            def transfers_fit(shard):
-                return (not shard['inputs'] or mode == 'bulk' or
-                        transfer(host, shard['input_bytes'], 'up', concurrency[name]) < limit) and (
-                        not shard['outputs'] or
-                        transfer(host, shard['output_bytes'], 'down', concurrency[name]) < limit)
-
-            within_timeouts &= transfer(host, upload_bytes, 'up') < limit and all(map(transfers_fit, assigned))
+            within_timeouts &= (not (job['shared'] or (mode == 'bulk' and any(s['inputs'] for s in assigned)))
+                                or transfer(host, upload_bytes, 'up') < limit) and all(
+                                    shard_transfers_fit(host, shard, mode, concurrency[name]) for shard in assigned)
             if dispatch == 'dynamic':
-                dynamic_safe &= all(map(transfers_fit, job['jobs']))
+                dynamic_safe &= all(shard_transfers_fit(host, shard, mode, concurrency[name]) for shard in job['jobs'])
             rate = host['price_per_hour']
             cost += host['fixed_cost']
             if rate is None:
@@ -297,48 +509,161 @@ def schedule(job, hosts, mode):
             'within_timeouts': within_timeouts, 'lanes': lanes}
 
 
+def modeled_seconds(option, probe_seconds):
+    return option['estimated_seconds'] + (probe_seconds if option['mode'] != 'local' else 0)
+
+
+def fastest_schedule(job, hosts, modes, incumbent, within_budget, probe_seconds):
+    """Bounded search of fixed assignments using the existing transfer and capacity model."""
+    shards = sorted(job['jobs'], key=lambda shard: -shard['local_seconds'])
+    best_seconds = modeled_seconds(incumbent, probe_seconds) if incumbent else math.inf
+    lower_bound = math.inf
+    all_modes_proven = True
+    for mode in modes:
+        lanes, concurrency, initial = schedule_layout(job, hosts)
+        host_lanes = {}
+        for lane in lanes:
+            host_lanes.setdefault(lane['host']['ssh'], []).append(lane)
+        states_left = FASTEST_MAX_STATES
+        staged = dict.fromkeys(host_lanes, 0)
+        # One transfer at a time gives a lower bound until the used lanes are known.
+        choices = [[(host['ssh'], compute_seconds(host, shard) + overhead(host, shard, mode, 1))
+                    for host in hosts if concurrency[host['ssh']] and command_fits(host, shard)
+                    and shard_transfers_fit(host, shard, mode, 1)]
+                   for shard in shards]
+        if any(not options for options in choices):
+            continue
+        minimum_work = sum(min(duration for _, duration in options) for options in choices)
+        startup = {name: initial[name] + (0 if name == 'local' else probe_seconds) for name in host_lanes}
+        critical_path = max(min(startup[name] + duration for name, duration in options) for options in choices)
+        bound = max(critical_path, minimum_work / len(lanes))
+        lower_bound = min(lower_bound, bound)
+        if bound >= best_seconds:
+            continue
+        if len(shards) > FASTEST_MAX_SHARDS:
+            all_modes_proven = False
+            continue
+
+        def visit(depth):
+            nonlocal incumbent, best_seconds, states_left
+            if states_left == 0:
+                return False
+            states_left -= 1
+            if depth == len(shards):
+                route = summarize_schedule(job, hosts, mode, lanes, initial, staged)
+                seconds = modeled_seconds(route, probe_seconds)
+                if seconds < best_seconds and route['within_timeouts'] and within_budget(route):
+                    # summarize_schedule refers to the working lanes. Snapshot only improvements.
+                    incumbent = {**route, 'dispatch': 'fixed', 'lanes': [
+                        {**lane, 'jobs': list(lane['jobs'])} for lane in route['lanes']]}
+                    best_seconds = seconds
+                return True
+            shard = shards[depth]
+            assignments = []
+            for name, duration in choices[depth]:
+                total_input = staged[name] + shard['input_bytes']
+                setup = startup[name]
+                if name != 'local' and mode == 'bulk':
+                    setup += bulk_upload_overhead(host_lanes[name][0]['host'], job, total_input)
+                equivalent_lanes = set()
+                for lane in host_lanes[name]:
+                    finish = setup + lane['work'] + duration
+                    if finish >= best_seconds:
+                        continue
+                    # The same optimistic duration can hide different bandwidth needs.
+                    jobs = lane['jobs']
+                    signature = (bool(jobs), lane['work'])
+                    if name != 'local':
+                        signature += (sum(s['input_bytes'] for s in jobs) if mode == 'rolling' else 0,
+                                      sum(s['output_bytes'] for s in jobs))
+                    if signature in equivalent_lanes:
+                        continue
+                    equivalent_lanes.add(signature)
+                    assignments.append((finish, name, duration, lane))
+            for finish, name, duration, lane in sorted(assignments, key=lambda assignment: assignment[0]):
+                if finish >= best_seconds:
+                    break
+                previous = lane['work']
+                previous_input = staged[name]
+                staged[name] += shard['input_bytes']
+                lane['work'] += duration
+                lane['jobs'].append(shard)
+                complete = visit(depth + 1)
+                lane['jobs'].pop()
+                lane['work'] = previous
+                staged[name] = previous_input
+                if not complete:
+                    return False
+            return True
+
+        if not visit(0):
+            all_modes_proven = False
+    if incumbent is None:
+        return None
+    proven = all_modes_proven or lower_bound >= best_seconds
+    bound = best_seconds if proven else min(best_seconds, lower_bound)
+    return {**incumbent, 'dispatch': 'fixed', 'optimality': {
+        'lower_bound_seconds': round(bound, 6), 'gap_seconds': round(best_seconds - bound, 6),
+        'model_optimal': proven,
+    }}
+
+
+class NoEligiblePlan(ValueError):
+    pass
+
+
 def plan(job, local, hosts, budget, saving, dynamic=False, worker=None, *, probe_seconds=0):
     required = set(job['requires'])
     local_supported = required <= set(local['tags'])
     baseline = schedule(job, [local], 'rolling') if local_supported else None
     eligible = [host for host in hosts if required <= set(host['tags'])]
     estimates_known = all(shard['local_seconds'] > 0 for shard in job['jobs'])
-    transfers = ('rolling',) if dynamic else ('bulk', 'rolling')
+    fastest = job.get('optimize') == 'fastest' and worker is None
+    if fastest:
+        saving = 0
+    transfers = ('rolling',) if dynamic and not fastest else ('bulk', 'rolling')
 
     def within_budget(option):
         cost = option['estimated_cost']
         return budget is None or (cost is not None and cost <= budget)
 
+    def schedules(workers):
+        return [route for layout, mode in transfer_layouts(job, workers, transfers)
+                if (route := schedule(job, layout, mode)) is not None]
+
     if worker is not None:
         matching = [host for host in eligible if host['ssh'] == worker]
         if not matching or not estimates_known:
             raise ValueError('Sample needs an eligible SSH worker, cloud permission and runtime estimates.')
-        candidates = [route for mode in transfers if (route := schedule(job, matching, mode)) is not None]
+        candidates = schedules(matching)
         feasible = [option for option in candidates if option['within_timeouts'] and within_budget(option)]
         if not feasible:
             raise ValueError('Sample exceeds the estimated budget, command deadline or transfer timeout.')
         return min(feasible, key=lambda option: option['estimated_seconds']), candidates, baseline, estimates_known
     candidates = [baseline] if baseline else []
     if estimates_known:
-        for mode in transfers:
-            for host in eligible:
-                candidates.append(schedule(job, [host], mode))
-                if local_supported and len(job['jobs']) > 1:
-                    candidates.append(schedule(job, [local, host], mode))
-            if len(eligible) > 1 and len(job['jobs']) > 1:
-                candidates.append(schedule(job, eligible, mode))
-                if local_supported:
-                    candidates.append(schedule(job, [local, *eligible], mode))
+        for host in eligible:
+            candidates.extend(schedules([host]))
+            if local_supported and len(job['jobs']) > 1:
+                candidates.extend(schedules([local, host]))
+        if len(eligible) > 1 and len(job['jobs']) > 1:
+            candidates.extend(schedules(eligible))
+            if local_supported:
+                candidates.extend(schedules([local, *eligible]))
     candidates = [option for option in candidates if option is not None]
     feasible = [option for option in candidates if option['within_timeouts'] and within_budget(option) and
                 (option['mode'] == 'local' or not baseline or
                  option['estimated_seconds'] + probe_seconds < baseline['estimated_seconds'] * (1 - saving))]
-    if not feasible:
-        raise ValueError('No eligible plan. Check tags, runtime estimates, cloud permission, command deadlines, transfer limits and budget.')
-    selected = min(feasible, key=lambda option: (option['estimated_seconds'] +
-                                                (probe_seconds if option['mode'] != 'local' else 0),
+    selected = min(feasible, key=lambda option: (modeled_seconds(option, probe_seconds),
                                                 math.inf if option['estimated_cost'] is None else option['estimated_cost'],
-                                                option['dispatch'] != 'dynamic'))
+                                                option['dispatch'] != 'dynamic'), default=None)
+    if fastest and estimates_known:
+        considered = ([local] if local_supported else []) + eligible
+        selected = fastest_schedule(job, considered, transfers, selected, within_budget, probe_seconds)
+        if selected:
+            candidates.append(selected)
+    if selected is None:
+        raise NoEligiblePlan('No eligible plan. Check tags, runtime estimates, cloud permission, command deadlines, transfer limits and budget.')
     return selected, candidates, baseline, estimates_known
 
 
@@ -348,14 +673,38 @@ def public(option):
                                 for lane in option['lanes']]}
 
 
-def ssh(host, command, **kwargs):
+def ssh(host, command, *, cancel=None, **kwargs):
     kwargs.setdefault('stdin', subprocess.DEVNULL)
-    return subprocess.run([*SSH, '--', host['ssh'], command], timeout=host.get('operation_timeout', 300), **kwargs)
-
-
-def probe_ssh(host, command, timeout, stop):
     argv = [*SSH, '--', host['ssh'], command]
-    with subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    timeout = host.get('operation_timeout', 300)
+    if cancel is None:
+        return subprocess.run(argv, timeout=timeout, **kwargs)
+    check = kwargs.pop('check', False)
+    if kwargs.pop('capture_output', False):
+        kwargs.update(stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    check_cancel(cancel)
+    deadline = time.monotonic() + timeout
+    with subprocess.Popen(argv, start_new_session=True, **kwargs) as child:
+        try:
+            while (remaining := deadline - time.monotonic()) > 0:
+                check_cancel(cancel)
+                try:
+                    stdout, stderr = child.communicate(timeout=min(.025, remaining))
+                except subprocess.TimeoutExpired:
+                    continue
+                response = subprocess.CompletedProcess(argv, child.returncode, stdout, stderr)
+                if check:
+                    response.check_returncode()
+                return response
+            raise subprocess.TimeoutExpired(argv, timeout)
+        finally:
+            if child.returncode is None:
+                kill_group(child)
+
+
+def probe_ssh(host, command, timeout, stop, *, stdin=subprocess.DEVNULL):
+    argv = [*SSH, '--', host['ssh'], command]
+    with subprocess.Popen(argv, stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                           text=True, start_new_session=True) as child:
         deadline = time.monotonic() + timeout
         try:
@@ -371,311 +720,6 @@ def probe_ssh(host, command, timeout, stop):
         finally:
             if child.returncode is None:
                 kill_group(child)
-
-
-def default_profile(config):
-    default = Path.home() / '.config' / 'cloud-compute-skill' / 'profile.json'
-    return config or (default if default.is_file() else None)
-
-
-def active_worker_names(config):
-    try:
-        profile = json.loads(config.read_text())
-        return {host['ssh'] for host in profile.get('hosts', []) if host.get('enabled') is not False}
-    except (OSError, ValueError, AttributeError, TypeError, KeyError):
-        return set()
-
-
-def probe_hosts(local, hosts, *, include_local=True, connectivity_only=False, local_snapshot=None, stop=None,
-                timeout=None):
-    command = ('command -v python3 >/dev/null' if connectivity_only else
-               shlex.join(['python3', '-c', Path(host_probe.__file__).read_text()]))
-    maximum = 6 if connectivity_only else SSH_PROBE_TIMEOUT_SECONDS
-    deadline = time.monotonic() + (min(timeout, maximum) if timeout is not None else maximum)
-    stop = stop or Event()
-
-    def inspect(host):
-        name = host['ssh']
-        info = {'host': name, 'configured_slots': host.get('slots'), 'tags': host['tags']}
-        try:
-            if name == 'local':
-                hardware = host_probe.collect() if local_snapshot is None else local_snapshot
-            else:
-                if stop.is_set():
-                    return {**info, 'reachable': False, 'failure_kind': 'canceled'}
-                started = time.monotonic()
-                remaining = deadline - started
-                if remaining <= 0:
-                    raise subprocess.TimeoutExpired('ssh', 0)
-                response = probe_ssh(host, command, remaining, stop)
-                elapsed = time.monotonic() - started
-                if connectivity_only:
-                    return {**info, 'reachable': True}
-                hardware = json.loads(response.stdout)
-                if not isinstance(hardware, dict) or 'os' not in hardware:
-                    raise ValueError('Invalid hardware report')
-                hardware['ssh_seconds'] = max(0, elapsed - hardware.pop('collection_seconds', 0))
-            return {**info, 'reachable': True, **hardware}
-        except (OSError, ValueError, subprocess.SubprocessError) as error:
-            return {**info, 'reachable': False, 'error': type(error).__name__,
-                    'failure_kind': failure_kind(error)}
-
-    workers = [local, *hosts] if include_local else hosts
-    with ThreadPoolExecutor(max_workers=max(1, min(16, len(workers)))) as pool:
-        machines = list(pool.map(inspect, workers))
-    return {'observed_at': datetime.now(timezone.utc).isoformat(), 'machines': machines}
-
-
-def worker_capacity(machine, ceiling, job):
-    """Return the number of additional jobs allowed by resources and the optional ceiling."""
-    running = machine.get('running_jobs') or 0
-    demand = job['resources']
-    core_counts = [machine.get(key) for key in ('visible_cpus', 'cpu_quota')]
-    cores = min((item for item in core_counts if item is not None), default=None)
-    cpu_load = machine.get('cpu_utilization_percent') or 0
-    ram_free = machine.get('memory_available_bytes')
-    limits = []
-    if cores is not None:
-        # A default single-threaded job can also run on a fractional CPU quota.
-        nominal = max(1, int(cores // demand['cpu_cores'])) if demand['cpu_cores'] == 1 else int(cores // demand['cpu_cores'])
-        spare = math.ceil(cores * (1 - cpu_load / 100) / demand['cpu_cores'])
-        limits.extend([max(0, nominal - running), spare])
-    if cpu_load >= 90:
-        limits.append(0)
-    if ram_free is not None:
-        limits.append(int(ram_free // (demand['memory_mib'] * 2**20)))
-    if GPU_TAGS.intersection(job['requires']):
-        # The scheduler does not bind a shard to a device; use the default GPU.
-        gpus = [gpu for gpu in machine.get('gpus', []) if gpu.get('vram_mib')]
-        if gpus:
-            gpu = gpus[0]
-            share = demand['gpu_percent']
-            nominal = min(int(100 // share), int(gpu['vram_mib'] // demand['gpu_memory_mib']))
-            load = gpu.get('utilization_percent') or 0
-            used = gpu.get('vram_used_mib') or 0
-            # Tolerate five percentage points of background load in this short sample.
-            limits.extend([max(0, nominal - running), 0 if load >= 90 else int((105 - load) // share),
-                           int((gpu['vram_mib'] - used) // demand['gpu_memory_mib'])])
-        else:
-            limits.append(max(0, (ceiling or 1) - running))
-    if ceiling is not None and ceiling <= running:
-        return 0, 'configured_limit'
-    if not limits:
-        limits.append(max(0, (ceiling or 1) - running))
-    capacity = max(0, min(*limits, 128, (ceiling - running) if ceiling is not None else 128))
-    return capacity, 'available' if capacity else 'resource_headroom'
-
-
-def local_for_job(local, job):
-    try:
-        machine = host_probe.local_capacity()
-    except OSError:
-        machine = {}
-    capacity, _ = worker_capacity(machine, local['slots'], job)
-    # Keep a usable local fallback when a temporary resource dip gives a zero estimate.
-    return {**local, 'slots': max(1, capacity)}, capacity, machine
-
-
-def state_path():
-    return Path.home() / '.local' / 'state' / 'cloud-compute-skill'
-
-
-def reservation_path():
-    return state_path() / 'reservations'
-
-
-@contextmanager
-def admission(enabled, *, wait=True):
-    if not enabled:
-        yield
-        return
-    root = reservation_path()
-    root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with (root / 'admission.lock').open('ab') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
-        yield
-
-
-def active_reservations(name, *, prune=False):
-    active = set()
-    for path in (reservation_path() / name).glob('*.lock'):
-        try:
-            with path.open('rb') as lock:
-                try:
-                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except BlockingIOError:
-                    active.add(path.stem)
-                else:
-                    if prune:
-                        path.unlink(missing_ok=True)
-        except FileNotFoundError:
-            continue
-    return active
-
-
-def reserve(route, scope):
-    for lane in route['lanes']:
-        name = lane['host']['ssh']
-        if name == 'local':
-            continue
-        path = reservation_path() / name / (uuid4().hex + '.lock')
-        path.parent.mkdir(exist_ok=True, mode=0o700)
-        lock = scope.enter_context(path.open('xb'))
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        scope.callback(path.unlink, missing_ok=True)
-        lane['reservation'] = path.stem
-
-
-def available_workers(hosts, inspection, job, *, prune=False):
-    configured = {host['ssh']: host for host in hosts}
-    eligible = []
-    for machine in inspection['machines']:
-        host = configured.get(machine['host'])
-        if not host:
-            continue
-        slots, state = (worker_capacity(machine, host.get('slots'), job) if machine['reachable']
-                        else (0, 'unreachable'))
-        if slots:
-            pending = active_reservations(machine['host'], prune=prune) - set(machine.get('active_reservations', []))
-            slots = max(0, slots - len(pending))
-            if not slots:
-                state = 'reserved_capacity'
-        machine.update(available_slots=slots, capacity_state=state)
-        if slots:
-            eligible.append({**host, 'slots': slots, 'ssh_seconds': machine.get('ssh_seconds', 0),
-                             'configured_slot_limit': host.get('slots')})
-    return eligible
-
-
-def check_availability(config=None, *, probe_remote=True, first_check=False, state_dir=None, observations=None, wait=True):
-    """Observe only registered hosts and report changes since the previous check."""
-    state_dir = state_dir or state_path()
-    state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-    identity = hashlib.sha256(str(config.resolve()).encode()).hexdigest() if config else 'default'
-    suffix = '-remote' if probe_remote else '-local'
-    state = state_dir / f'availability-{identity}{suffix}.json'
-    with state.with_suffix('.lock').open('a') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
-        configured = default_profile(config)
-        profile = json.loads(configured.read_text()) if configured else {}
-        if not isinstance(profile, dict):
-            raise ValueError('The worker profile must be an object')
-        digest = None if configured is None else hashlib.sha256(
-            json.dumps(profile, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
-        local, hosts, *_ = read_profile(configured, True, profile=profile)
-        state_source = hosts if probe_remote else []
-        statuses = {host['ssh']: 'unchecked' for host in hosts}
-        if state_source:
-            if observations is None:
-                observations = probe_hosts(local, state_source, include_local=False, connectivity_only=True)['machines']
-            statuses.update((item['host'], 'available' if item['reachable'] else 'unavailable')
-                            for item in observations if item['host'] in statuses)
-        try:
-            previous = json.loads(state.read_text())
-            if not isinstance(previous, dict):
-                previous = None
-        except (FileNotFoundError, ValueError):
-            previous = None
-        if probe_remote and previous and previous.get('profile_digest') == digest:
-            for name, status in statuses.items():
-                if status == 'unchecked':
-                    statuses[name] = previous.get('hosts', {}).get(name, status)
-        snapshot = {'profile_digest': digest, 'hosts': statuses}
-        if previous != snapshot:
-            with tempfile.NamedTemporaryFile(mode='w', dir=state_dir, delete=False) as handle:
-                pending = Path(handle.name)
-                try:
-                    json.dump(snapshot, handle)
-                    handle.flush()
-                    pending.replace(state)
-                finally:
-                    pending.unlink(missing_ok=True)
-    first = not previous or first_check
-    config_changed = previous is not None and previous.get('profile_digest') != digest
-    status_changed = previous is not None and previous.get('hosts') != statuses
-    available = sorted(name for name, status in statuses.items() if status == 'available')
-    unavailable = sorted(name for name, status in statuses.items() if status == 'unavailable')
-    unchecked = sorted(name for name, status in statuses.items() if status == 'unchecked')
-    notice = None
-    if first or config_changed or status_changed:
-        if unchecked:
-            notice = f'已登记但未获探测权限：{"、".join(unchecked)}。'
-        elif not available:
-            notice = '尚无可用云计算服务。'
-        elif unavailable:
-            notice = f'云算力可用主机为{"、".join(available)}，不可用主机为{"、".join(unavailable)}。'
-        else:
-            notice = f'云算力可用：{"、".join(available)}。'
-        if config_changed:
-            notice = '云算力配置已更新，' + notice
-    return {'first_check': first, 'config_changed': config_changed, 'status_changed': status_changed,
-            'available': available, 'unavailable': unavailable, 'unchecked': unchecked, 'notice': notice}
-
-
-def remote_cd(root, command):
-    return f'cd {shlex.quote(root)} && {command}'
-
-
-def upload(host, root, workspace, entries):
-    if not entries:
-        return
-    compressed = host.get('compress', False)
-    with tempfile.TemporaryFile() as data:
-        archive_options = {'mode': 'w:gz', 'compresslevel': 1} if compressed else {'mode': 'w'}
-        with tarfile.open(fileobj=data, **archive_options) as archive:
-            for source, target in entries:
-                archive.add(regular(root, source), arcname=target, recursive=False)
-        data.seek(0)
-        ssh(host, remote_cd(workspace, 'tar -xzf -' if compressed else 'tar -xf -'), stdin=data, check=True)
-
-
-def collect(data, outputs, target):
-    expected = set(outputs)
-    with tarfile.open(fileobj=data, mode='r|') as archive:
-        for member in archive:
-            if member.name not in expected or not member.isfile():
-                raise ValueError(f'Unexpected archive entry: {member.name}')
-            expected.remove(member.name)
-            file = target / member.name
-            file.parent.mkdir(parents=True, exist_ok=True)
-            with archive.extractfile(member) as source, file.open('xb') as destination:
-                shutil.copyfileobj(source, destination)
-    if expected:
-        raise ValueError(f'Missing output files: {sorted(expected)}')
-
-
-def log(message):
-    print(message, file=sys.stderr, flush=True)
-
-
-def failure_kind(error):
-    if isinstance(error, subprocess.TimeoutExpired):
-        return 'timeout'
-    if isinstance(error, subprocess.CalledProcessError) and error.returncode == 255:
-        details = error.stderr or ''
-        if isinstance(details, bytes):
-            details = details.decode(errors='replace')
-        return 'timeout' if 'timed out' in details.casefold() else 'ssh_unavailable'
-    return 'operation_failed'
-
-
-class StagingFailure(Exception):
-    def __init__(self, stage, error, kind=None):
-        super().__init__(str(error))
-        self.stage = stage
-        self.kind = kind or failure_kind(error)
-
-
-OPERATION_ERRORS = (OSError, ValueError, subprocess.SubprocessError, tarfile.TarError)
-EXECUTION_ERRORS = OPERATION_ERRORS + (RuntimeError,)
-STAGING_ERRORS = OPERATION_ERRORS + (StagingFailure,)
-
-
-def kill_group(child):
-    try:
-        os.killpg(child.pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
 
 
 NETWORK_SAMPLE = """
@@ -759,11 +803,571 @@ def measure_network(host, deadline, stop, *, command=None):
                 kill_group(child)
 
 
+def network_affects_plan(job):
+    return job.get('optimize') == 'fastest' and max(
+        job['shared_bytes'] + sum(shard['input_bytes'] for shard in job['jobs']),
+        sum(shard['output_bytes'] for shard in job['jobs'] if shard['outputs']),
+    ) >= NETWORK_SAMPLE_BYTES
+
+
+def default_profile(config):
+    default = Path.home() / '.config' / 'cloud-compute-skill' / 'profile.json'
+    return config or (default if default.is_file() else None)
+
+
+def active_worker_names(config):
+    try:
+        profile = json.loads(config.read_text())
+        return {host['ssh'] for host in profile.get('hosts', []) if host.get('enabled') is not False}
+    except (OSError, ValueError, AttributeError, TypeError, KeyError):
+        return set()
+
+
+def probe_hosts(local, hosts, *, include_local=True, connectivity_only=False, local_snapshot=None, stop=None,
+                timeout=None, network_job=None):
+    command = ('command -v python3 >/dev/null || exit 127' if connectivity_only else
+               shlex.join(['python3', '-c', Path(host_probe.__file__).read_text()]))
+    maximum = 6 if connectivity_only else SSH_PROBE_TIMEOUT_SECONDS
+    deadline = time.monotonic() + (min(timeout, maximum) if timeout is not None else maximum)
+    stop = stop or Event()
+
+    def inspect(host):
+        name = host['ssh']
+        info = {'host': name, 'configured_slots': host.get('slots'), 'tags': host['tags']}
+        try:
+            if name == 'local':
+                hardware = host_probe.collect() if local_snapshot is None else local_snapshot
+                if 'cuda_devices' not in hardware:
+                    hardware = {**hardware, 'cuda_devices': host_probe.cuda_probe(hardware.get('os'))[0]}
+            else:
+                if stop.is_set():
+                    return {**info, 'reachable': False, 'failure_kind': 'canceled'}
+                started = time.monotonic()
+                remaining = deadline - started
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired('ssh', 0)
+                response = probe_ssh(host, command, remaining, stop)
+                elapsed = time.monotonic() - started
+                if connectivity_only:
+                    return {**info, 'reachable': True}
+                hardware = json.loads(response.stdout)
+                if not isinstance(hardware, dict) or 'os' not in hardware:
+                    raise ValueError('Invalid hardware report')
+                hardware['ssh_seconds'] = max(0, elapsed - hardware.pop('collection_seconds', 0))
+                if network_job and worker_capacity(hardware, host.get('slots'), network_job)[0]:
+                    hardware['network'] = worker_network(host, deadline, stop)
+            return {**info, 'reachable': True, **hardware}
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            if isinstance(error, subprocess.CalledProcessError) and error.returncode == 127:
+                return {**info, 'reachable': False, 'failure_kind': 'environment_missing',
+                        'environment_missing': ['python3']}
+            return {**info, 'reachable': False, 'error': type(error).__name__,
+                    'failure_kind': failure_kind(error)}
+
+    workers = [local, *hosts] if include_local else hosts
+    with ThreadPoolExecutor(max_workers=max(1, min(16, len(workers)))) as pool:
+        machines = list(pool.map(inspect, workers))
+    return {'observed_at': datetime.now(timezone.utc).isoformat(), 'machines': machines}
+
+
+def worker_capacity(machine, ceiling, job):
+    """Return the number of additional jobs allowed by resources and the optional ceiling."""
+    cuda = 'cuda' in job['requires']
+    if cuda and not machine.get('cuda_devices'):
+        return 0, 'cuda_unavailable'
+    running = machine.get('running_jobs') or 0
+    demand = job['resources']
+    core_counts = [machine.get(key) for key in ('visible_cpus', 'cpu_quota')]
+    cores = min((item for item in core_counts if item is not None), default=None)
+    cpu_load = machine.get('cpu_utilization_percent') or 0
+    ram_free = machine.get('memory_available_bytes')
+    limits = []
+    if cores is not None:
+        # A default single-threaded job can also run on a fractional CPU quota.
+        nominal = max(1, int(cores // demand['cpu_cores'])) if demand['cpu_cores'] == 1 else int(cores // demand['cpu_cores'])
+        spare = math.ceil(cores * (1 - cpu_load / 100) / demand['cpu_cores'])
+        limits.extend([max(0, nominal - running), spare])
+    if cpu_load >= 90:
+        limits.append(0)
+    if ram_free is not None:
+        limits.append(int(ram_free // (demand['memory_mib'] * 2**20)))
+    if GPU_TAGS.intersection(job['requires']):
+        # Schedule CUDA tasks against the device visible to their process as ordinal 0.
+        gpus = [gpu for gpu in machine.get('gpus', []) if gpu.get('vram_mib')
+                and (not cuda or gpu.get('cuda_device_0'))]
+        if gpus:
+            gpu = gpus[0]
+            if cuda and gpu['vram_mib'] < demand['gpu_memory_mib']:
+                return 0, 'cuda_memory_insufficient'
+            share = demand['gpu_percent']
+            nominal = min(int(100 // share), int(gpu['vram_mib'] // demand['gpu_memory_mib']))
+            load = gpu.get('utilization_percent') or 0
+            used = gpu.get('vram_used_mib') or 0
+            # Tolerate five percentage points of background load in this short sample.
+            limits.extend([max(0, nominal - running), 0 if load >= 90 else int((105 - load) // share),
+                           int((gpu['vram_mib'] - used) // demand['gpu_memory_mib'])])
+        else:
+            limits.append(max(0, (1 if cuda else (ceiling or 1)) - running))
+    if ceiling is not None and ceiling <= running:
+        return 0, 'configured_limit'
+    if not limits:
+        limits.append(max(0, (ceiling or 1) - running))
+    capacity = max(0, min(*limits, 128, (ceiling - running) if ceiling is not None else 128))
+    return capacity, 'available' if capacity else 'resource_headroom'
+
+
+def local_for_job(local, job):
+    cuda = 'cuda' in job['requires']
+    try:
+        machine = host_probe.collect(capacity_only=True) if cuda else host_probe.local_capacity()
+    except OSError:
+        machine = {}
+    capacity, reason = worker_capacity(machine, local['slots'], job)
+    if cuda:
+        tags = set(local['tags']) - {'cuda'}
+        if reason not in ('cuda_unavailable', 'cuda_memory_insufficient'):
+            tags.add('cuda')
+        local = {**local, 'tags': sorted(tags)}
+        if reason == 'cuda_memory_insufficient':
+            machine = {**machine, 'capacity_state': reason}
+    # Keep a usable local fallback when a temporary resource dip gives a zero estimate.
+    return {**local, 'slots': max(1, capacity)}, capacity, machine
+
+
+def state_path():
+    return Path.home() / '.local' / 'state' / 'cloud-compute-skill'
+
+
+def network_rate_path(host, direction):
+    return state_path() / 'network' / f'{host["ssh"]}-{direction}.json'
+
+
+def ssh_config_generation():
+    config = Path.home() / '.ssh' / 'config'
+    try:
+        return config.stat().st_mtime_ns
+    except FileNotFoundError:
+        return 0
+
+
+def observe_transfer(host, direction, size, elapsed):
+    """Keep recent successful payload measurements even across runner processes."""
+    if size < NETWORK_SAMPLE_BYTES or (direction == 'up' and host.get('compress')) or elapsed <= 0:
+        return
+    # SSH time is also charged separately by the planner. Limit the correction on short transfers.
+    duration = elapsed - min(host.get('ssh_seconds', 0), elapsed / 2)
+    try:
+        sample = {'mbps': size * 8 / (duration * 1_000_000), 'bytes': size,
+                  'observed_at': time.time(), 'ssh_generation': ssh_config_generation()}
+        path = network_rate_path(host, direction)
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(mode='w', dir=path.parent, delete=False) as data:
+            temporary = data.name
+            try:
+                json.dump(sample, data)
+                data.flush()
+                os.replace(temporary, path)
+            finally:
+                Path(temporary).unlink(missing_ok=True)
+    except OSError:
+        pass  # Rate history is optional and must never turn a successful transfer into a failure.
+
+
+def worker_network(host, deadline, stop):
+    directions = ('up', 'down')
+    rates = {f'{direction}_mbps': host[f'{direction}_mbps'] for direction in directions}
+    history = {}
+    for direction in directions:
+        if direction == 'up' and host.get('compress'):
+            continue
+        try:
+            sample = json.loads(network_rate_path(host, direction).read_text())
+            age = time.time() - sample['observed_at']
+            rate = number(sample['mbps'], 'recent network rate', .000001)
+            if (0 <= age <= NETWORK_HISTORY_SECONDS and sample['bytes'] >= NETWORK_SAMPLE_BYTES and
+                    sample['ssh_generation'] == ssh_config_generation()):
+                history[direction] = rate
+        except (OSError, KeyError, TypeError, ValueError):
+            continue
+    sources = dict.fromkeys(directions, 'configured')
+    network = {}
+    needed = ('down',) if host.get('compress') else directions
+    if any(direction not in history for direction in needed):
+        try:
+            rates.update(measure_network(host, deadline, stop))
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            network['failure_kind'] = failure_kind(error)
+        else:
+            sources = dict.fromkeys(directions, 'measured')
+            network['sample_bytes'] = NETWORK_SAMPLE_BYTES
+    for direction, rate in history.items():
+        rates[f'{direction}_mbps'] = rate
+        sources[direction] = 'transfer'
+    if host.get('compress'):
+        network['planning_up_mbps'] = host['up_mbps']
+    source = sources['down'] if len(set(sources.values())) == 1 else 'mixed'
+    return {**network, **rates, 'source': source, 'direction_sources': sources}
+
+
+def reservation_path():
+    return state_path() / 'reservations'
+
+
+@contextmanager
+def admission(enabled, *, wait=True):
+    if not enabled:
+        yield
+        return
+    root = reservation_path()
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with (root / 'admission.lock').open('ab') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+
+
+def active_reservations(name, *, prune=False):
+    active = set()
+    for path in (reservation_path() / name).glob('*.lock'):
+        try:
+            with path.open('rb') as lock:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    active.add(path.stem)
+                else:
+                    if prune:
+                        path.unlink(missing_ok=True)
+        except FileNotFoundError:
+            continue
+    return active
+
+
+def reserve(route, scope):
+    for lane in route['lanes']:
+        name = lane['host']['ssh']
+        if name == 'local':
+            continue
+        path = reservation_path() / name / (uuid4().hex + '.lock')
+        path.parent.mkdir(exist_ok=True, mode=0o700)
+        lock = scope.enter_context(path.open('xb'))
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        scope.callback(path.unlink, missing_ok=True)
+        lane['reservation'] = path.stem
+
+
+def available_workers(hosts, inspection, job, *, prune=False):
+    configured = {host['ssh']: host for host in hosts}
+    eligible = []
+    for machine in inspection['machines']:
+        host = configured.get(machine['host'])
+        if not host:
+            continue
+        slots, state = (worker_capacity(machine, host.get('slots'), job) if machine['reachable']
+                        else (0, 'unreachable'))
+        if slots:
+            pending = active_reservations(machine['host'], prune=prune) - set(machine.get('active_reservations', []))
+            slots = max(0, slots - len(pending))
+            if not slots:
+                state = 'reserved_capacity'
+        machine.update(available_slots=slots, capacity_state=state)
+        if slots:
+            network = machine.get('network', {})
+            tags = sorted(set(host['tags']) | {'cuda'}) if machine.get('cuda_devices') else host['tags']
+            eligible.append({**host, 'tags': tags, 'slots': slots, 'ssh_seconds': machine.get('ssh_seconds', 0),
+                             'up_mbps': network.get('planning_up_mbps', network.get('up_mbps', host['up_mbps'])),
+                             'down_mbps': network.get('down_mbps', host['down_mbps']),
+                             'configured_slot_limit': host.get('slots')})
+    return eligible
+
+
+def cuda_hosts(observations):
+    return sorted(item['host'] for item in observations if item['reachable'] and item.get('cuda_devices'))
+
+
+def environment_issues(profile, observations):
+    issues = {}
+    records = profile.get('inactive_hosts')
+    for host in records if isinstance(records, list) else ():
+        if not isinstance(host, dict):
+            continue
+        name = host.get('ssh')
+        if not isinstance(name, str) or name == 'local' or not ID.fullmatch(name):
+            continue
+        if (host.get('enabled') is not False and host.get('authorization') == 'authorized'
+                and host.get('attention') == 'environment_needed'):
+            missing = host.get('environment_missing', [])
+            issues[name] = ([item for item in missing if isinstance(item, str) and ID.fullmatch(item)]
+                            if isinstance(missing, list) else [])
+    for host in observations or []:
+        if host.get('failure_kind') == 'environment_missing':
+            issues[host['host']] = host['environment_missing']
+    return issues
+
+
+def environment_notice(issues):
+    details = '、'.join(f'{name}（缺少 {"、".join(missing)}）' if missing else name
+                       for name, missing in sorted(issues.items()))
+    return f'云机环境未就绪，{details} 暂不可用于调度。'
+
+
+def check_availability(config=None, *, probe_remote=True, first_check=False, state_dir=None, observations=None,
+                       wait=True, report_cloud=True):
+    """Observe only registered hosts and report changes since the previous check."""
+    state_dir = state_dir or state_path()
+    state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    identity = hashlib.sha256(str(config.resolve()).encode()).hexdigest() if config else 'default'
+    suffix = '-remote' if probe_remote else '-local'
+    state = state_dir / f'availability-{identity}{suffix}.json'
+    with state.with_suffix('.lock').open('a') as lock:
+        record_snapshot = True
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            # Configuration and an already completed probe can still supply a notice.
+            record_snapshot = False
+        configured = default_profile(config)
+        profile = json.loads(configured.read_text()) if configured else {}
+        if not isinstance(profile, dict):
+            raise ValueError('The worker profile must be an object')
+        digest = None if configured is None else hashlib.sha256(
+            json.dumps(profile, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+        local, hosts, *_ = read_profile(configured, True, profile=profile)
+        state_source = hosts if probe_remote else []
+        statuses = {host['ssh']: 'unchecked' for host in hosts}
+        if state_source:
+            if observations is None and record_snapshot:
+                observations = probe_hosts(local, state_source, include_local=False, connectivity_only=True)['machines']
+            statuses.update((item['host'], 'available' if item['reachable'] else 'unavailable')
+                            for item in observations or [] if item['host'] in statuses)
+        try:
+            previous = json.loads(state.read_text())
+            if not isinstance(previous, dict):
+                previous = None
+        except (FileNotFoundError, ValueError):
+            previous = None
+        current_statuses = statuses.copy()
+        if probe_remote and previous and previous.get('profile_digest') == digest:
+            for name, status in statuses.items():
+                if status == 'unchecked':
+                    statuses[name] = previous.get('hosts', {}).get(name, status)
+        devices = previous.get('cuda_hosts', {}).copy() if previous and previous.get('profile_digest') == digest else {}
+        observed_cuda = cuda_hosts(observations or [])
+        for item in observations or []:
+            if not item['reachable'] or 'cuda_devices' in item:
+                devices[item['host']] = item['host'] in observed_cuda
+        snapshot = {'profile_digest': digest, 'hosts': statuses, 'cuda_hosts': devices}
+        if record_snapshot and previous != snapshot:
+            with tempfile.NamedTemporaryFile(mode='w', dir=state_dir, delete=False) as handle:
+                pending = Path(handle.name)
+                try:
+                    json.dump(snapshot, handle)
+                    handle.flush()
+                    pending.replace(state)
+                finally:
+                    pending.unlink(missing_ok=True)
+    first = not previous or first_check
+    config_changed = previous is not None and previous.get('profile_digest') != digest
+    status_changed = previous is not None and previous.get('hosts') != statuses
+    available = sorted(name for name, status in current_statuses.items() if status == 'available')
+    unavailable = sorted(name for name, status in current_statuses.items() if status == 'unavailable')
+    unchecked = sorted(name for name, status in current_statuses.items() if status == 'unchecked')
+    notice = None
+    if report_cloud and (first or config_changed or status_changed):
+        if unchecked and not (available or unavailable):
+            notice = f'已登记云算力：{"、".join(unchecked)}，本次未探测。'
+        elif unchecked:
+            parts = []
+            if available:
+                parts.append(f'云算力可用：{"、".join(available)}')
+            if unavailable:
+                parts.append(f'不可用：{"、".join(unavailable)}')
+            parts.append(f'未探测：{"、".join(unchecked)}')
+            notice = '，'.join(parts) + '。'
+        elif not available:
+            notice = '尚无可用云计算服务。'
+        elif unavailable:
+            notice = f'云算力可用主机为{"、".join(available)}，不可用主机为{"、".join(unavailable)}。'
+        else:
+            notice = f'云算力可用：{"、".join(available)}。'
+        if config_changed:
+            notice = '云算力配置已更新，' + notice
+    issues = environment_issues(profile, observations) if report_cloud else {}
+    if issues:
+        detail = environment_notice(issues)
+        if available or unchecked:
+            notice = (notice or '') + detail
+        else:
+            notice = ('云算力配置已更新，' if config_changed else '') + detail
+    return {'first_check': first, 'config_changed': config_changed, 'status_changed': status_changed,
+            'available': available, 'unavailable': unavailable, 'unchecked': unchecked,
+            'cuda_hosts': observed_cuda, 'environment_issues': issues, 'notice': notice}
+
+
+def remote_cd(root, command):
+    return f'cd {shlex.quote(root)} && {command}'
+
+
+def upload(host, root, workspace, entries, *, cancel=None):
+    if not entries:
+        return
+    compressed = host.get('compress', False)
+    with tempfile.TemporaryFile() as data:
+        archive_options = {'mode': 'w:gz', 'compresslevel': 1} if compressed else {'mode': 'w'}
+        with tarfile.open(fileobj=data, **archive_options) as archive:
+            for source, target in entries:
+                path = regular(root, source)
+                if cancel is None:
+                    archive.add(path, arcname=target, recursive=False)
+                else:
+                    with path.open('rb') as payload:
+                        archive.addfile(archive.gettarinfo(path, arcname=target), CancelReader(payload, cancel))
+        size = data.tell()
+        data.seek(0)
+        started = time.monotonic()
+        ssh(host, remote_cd(workspace, 'tar -xzf -' if compressed else 'tar -xf -'), stdin=data, check=True, cancel=cancel)
+        observe_transfer(host, 'up', size, time.monotonic() - started)
+
+
+def workspace_template(host):
+    if host.get('work_root'):
+        return shlex.quote(host['work_root'].rstrip('/') + '/.cloud-compute.XXXXXXXX')
+    return '"$HOME/.cloud-compute.XXXXXXXX"'
+
+
+def measure_workload(host, root, job, timeout, stop):
+    sample = job['calibration']
+    command_timeout = min(sample['timeout_seconds'], timeout)
+    environment = ['env', *CUDA_ENV] if 'cuda' in job['requires'] else []
+    worker = shlex.join([*environment, 'python3', '-c', CALIBRATION_WORKER, WORKER, str(command_timeout),
+                         json.dumps(sample['argv'])])
+    command = (f'workspace=$(mktemp -d {workspace_template(host)}) || exit 1; '
+               "trap 'rm -rf -- \"$workspace\"' EXIT; cd \"$workspace\" && tar -xf - && " + worker)
+    with tempfile.TemporaryFile() as data:
+        with tarfile.open(fileobj=data, mode='w') as archive:
+            for name in job['shared'] + sample['inputs']:
+                archive.add(regular(root, name), arcname=name, recursive=False)
+        data.seek(0)
+        response = probe_ssh(host, command, timeout, stop, stdin=data)
+    return number(float(response.stdout.strip()), 'sample command time', .000001)
+
+
+def calibrate_workers(root, job, workers, inspection, budget, deadline, stop, *, still_enabled=None):
+    """Charge a bounded sample allowance before trying each consenting worker."""
+    pending = []
+    results = {}
+    sample = job['calibration']
+    with ExitStack() as samples:
+        with admission(True, wait=False):
+            for host in available_workers(workers, inspection, job, prune=True):
+                name = host['ssh']
+                remaining = deadline - time.monotonic()
+                max_time = min(host['operation_timeout'], sample['timeout_seconds'] +
+                               transfer(host, sample['bytes'], 'up'), remaining)
+                if stop.is_set() or max_time <= 0:
+                    results[name] = {'state': 'skipped'}
+                    continue
+                if budget is not None:
+                    price = host['price_per_hour']
+                    # A disconnected sample can still run until its remote command deadline.
+                    billed_time = max_time + min(sample['timeout_seconds'], max_time)
+                    spend = (None if price is None else host['fixed_cost'] + billed_time * price / 3600 +
+                             sample['bytes'] * host['up_price_per_gb'] / 1_000_000_000)
+                    if spend is None or spend > budget:
+                        results[name] = {'state': 'budget_limited'}
+                        continue
+                    budget -= spend
+                reserve({'lanes': [{'host': host}]}, samples)
+                pending.append((host, max_time))
+        if pending:
+            def calibrate(item):
+                host, timeout = item
+                try:
+                    remaining = min(timeout, deadline - time.monotonic())
+                    if stop.is_set() or remaining <= 0 or (still_enabled and not still_enabled(host['ssh'])):
+                        return {'state': 'skipped'}
+                    seconds = measure_workload(host, root, job, remaining, stop)
+                    return {'state': 'measured', 'command_seconds': seconds}
+                except OPERATION_ERRORS as error:
+                    return {'state': 'canceled' if stop.is_set() else failure_kind(error)}
+
+            with ThreadPoolExecutor(max_workers=min(16, len(pending))) as pool:
+                results.update((host['ssh'], result) for (host, _), result in zip(pending, pool.map(calibrate, pending)))
+    return results, budget
+
+
+def collect(data, outputs, target, *, cancel=None):
+    expected = set(outputs)
+    with tarfile.open(fileobj=data, mode='r|') as archive:
+        for member in archive:
+            if member.name not in expected or not member.isfile():
+                raise ValueError(f'Unexpected archive entry: {member.name}')
+            expected.remove(member.name)
+            file = target / member.name
+            file.parent.mkdir(parents=True, exist_ok=True)
+            with archive.extractfile(member) as source, file.open('xb') as destination:
+                shutil.copyfileobj(CancelReader(source, cancel) if cancel is not None else source, destination)
+    if expected:
+        raise ValueError(f'Missing output files: {sorted(expected)}')
+
+
+def log(message):
+    print(message, file=sys.stderr, flush=True)
+
+
+def failure_kind(error):
+    if isinstance(error, subprocess.TimeoutExpired):
+        return 'timeout'
+    if isinstance(error, subprocess.CalledProcessError) and error.returncode == 255:
+        details = error.stderr or ''
+        if isinstance(details, bytes):
+            details = details.decode(errors='replace')
+        return 'timeout' if 'timed out' in details.casefold() else 'ssh_unavailable'
+    return 'operation_failed'
+
+
+class AttemptCanceled(Exception):
+    pass
+
+
+def check_cancel(cancel):
+    if cancel is not None and cancel.is_set():
+        raise AttemptCanceled
+
+
+class CancelReader:
+    def __init__(self, source, cancel):
+        self.source = source
+        self.cancel = cancel
+
+    def read(self, size):
+        check_cancel(self.cancel)
+        return self.source.read(size)
+
+
+class StagingFailure(Exception):
+    def __init__(self, stage, error, kind=None):
+        super().__init__(str(error))
+        self.stage = stage
+        self.kind = kind or failure_kind(error)
+
+
+OPERATION_ERRORS = (OSError, ValueError, subprocess.SubprocessError, tarfile.TarError)
+EXECUTION_ERRORS = OPERATION_ERRORS + (RuntimeError,)
+STAGING_ERRORS = OPERATION_ERRORS + (StagingFailure,)
+
+
+def kill_group(child):
+    try:
+        os.killpg(child.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
 
 def stream(argv, prefix, cwd=None, completion=None, timeout=None, cancel=None):
     if cancel is not None and cancel.is_set():
         return None
-    with subprocess.Popen(argv, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+    stdin = subprocess.PIPE if completion and cancel is not None else subprocess.DEVNULL
+    with subprocess.Popen(argv, cwd=cwd, stdin=stdin, stdout=subprocess.PIPE,
                           stderr=subprocess.STDOUT, text=True, errors='replace', bufsize=1,
                           start_new_session=timeout is not None) as child:
         expired = Event()
@@ -783,6 +1387,12 @@ def stream(argv, prefix, cwd=None, completion=None, timeout=None, cancel=None):
                 if cancel.wait(.02):
                     if not finished.is_set():
                         canceled.set()
+                        if child.stdin is not None:
+                            child.stdin.close()
+                            try:
+                                child.wait(timeout=.1)
+                            except subprocess.TimeoutExpired:
+                                pass
                         kill_group(child)
                     return
 
@@ -808,6 +1418,8 @@ def stream(argv, prefix, cwd=None, completion=None, timeout=None, cancel=None):
             if timer:
                 timer.cancel()
                 timer.join()
+        if canceled.is_set() and not expired.is_set():
+            return None
         if completion and result is None:
             if expired.is_set():
                 raise subprocess.TimeoutExpired(argv[0], timeout)
@@ -822,17 +1434,20 @@ def stream(argv, prefix, cwd=None, completion=None, timeout=None, cancel=None):
         return result if completion else code
 
 
-def prepare_remote(host, root, job, shards, mode, stack, retain, *, recheck=()):
-    template = ('"$HOME/.cloud-compute.XXXXXXXX"' if not host.get('work_root') else
-                shlex.quote(host['work_root'].rstrip('/') + '/.cloud-compute.XXXXXXXX'))
-    command = f'mktemp -d {template}'
+def prepare_remote(host, root, job, shards, mode, stack, retain, *, recheck=(), cancel=None):
+    template = workspace_template(host)
+    directories = ['base', *(f'jobs/{shard["id"]}' for shard in shards)]
+    mkdir = shlex.join(['mkdir', '-p', *directories])
+    command = (f'workspace=$(mktemp -d {template}) && '
+               f"if (cd \"$workspace\" && {mkdir}); then printf '%s\\n' \"$workspace\"; "
+               'else rm -rf -- "$workspace"; exit 1; fi')
     connection = host
     if recheck:
         device = 'gpu' if GPU_TAGS.intersection(job['requires']) else 'cpu'
         capacity = shlex.join(['python3', '-c', Path(host_probe.__file__).read_text(), 'capacity-only', device])
         command = f'{capacity} && {command}'
         connection = {**host, 'operation_timeout': min(SSH_PROBE_TIMEOUT_SECONDS, host['operation_timeout'])}
-    response = ssh(connection, command, capture_output=True, text=True, check=True)
+    response = ssh(connection, command, capture_output=True, text=True, check=True, cancel=cancel)
     snapshot, _, workspace = response.stdout.strip().rpartition('\n')
     if not recheck and snapshot:
         raise ValueError(f'Unexpected temporary path from {host["ssh"]}')
@@ -844,7 +1459,18 @@ def prepare_remote(host, root, job, shards, mode, stack, retain, *, recheck=()):
             log(f'[{host["ssh"]}] retained remote workspace {workspace}')
             return
         try:
-            ssh({**host, 'operation_timeout': min(15, host['operation_timeout'])}, f'rm -rf -- {shlex.quote(workspace)}', check=True)
+            command = f'rm -rf -- {shlex.quote(workspace)}'
+            timeout = min(15, host['operation_timeout'])
+            if cancel is None:
+                ssh({**host, 'operation_timeout': timeout}, command, check=True)
+            else:
+                # Speculative results are already transferred. Cleanup must not delay delivery.
+                child = subprocess.Popen([sys.executable, '-c', 'import subprocess, sys; '
+                                          'subprocess.run(sys.argv[2:], timeout=float(sys.argv[1]))',
+                                          str(timeout), *SSH, '--', host['ssh'], command],
+                                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                         stderr=subprocess.DEVNULL, start_new_session=True)
+                Thread(target=child.wait, daemon=True).start()
         except (OSError, subprocess.SubprocessError):
             log(f'[{host["ssh"]}] cleanup failed for {workspace}')
 
@@ -857,65 +1483,88 @@ def prepare_remote(host, root, job, shards, mode, stack, retain, *, recheck=()):
         pending = active_reservations(host['ssh']) - set(machine.get('active_reservations', [])) - set(recheck)
         if slots - len(pending) < len(recheck):
             raise StagingFailure('setup', f'Available capacity changed on {host["ssh"]}', 'capacity_changed')
-    directories = ['base', *(f'jobs/{shard["id"]}' for shard in shards)]
-    ssh(host, remote_cd(workspace, shlex.join(['mkdir', '-p', *directories])), check=True)
     entries = [(file, f'base/{file}') for file in job['shared']]
     if mode == 'bulk':
-        entries += [(file, f'jobs/{shard["id"]}/{file}') for shard in shards for file in shard['inputs']]
+        entries += [(source, f'jobs/{shard["id"]}/{name}')
+                    for shard in shards for source, name in shard_inputs(shard)]
     try:
-        upload(host, root, workspace, entries)
+        upload(host, root, workspace, entries, cancel=cancel)
     except OPERATION_ERRORS as error:
         raise StagingFailure('upload', error) from error
     return workspace
 
 
-def run_shard(host, root, shared, shard, mode, remote, local, results, reservation=None, *, cancel=None):
+def shard_inputs(shard):
+    sources = shard.get('_input_sources', {})
+    return [(sources.get(name, name), name) for name in shard['inputs']]
+
+
+def run_shard(host, root, shared, shard, mode, remote, local, results, reservation=None, *,
+              cancel=None, cuda=False, cpu_threads=1):
     name = shard['id']
     prefix = f'{host["ssh"]}/{name}'
     status = {'id': name, 'host': host['ssh'], 'exit_code': None}
+    environment = ['env', 'PYTHONUNBUFFERED=1', f'CLOUD_COMPUTE_CPU_THREADS={cpu_threads}',
+                   *(CUDA_ENV if cuda else ['CLOUD_COMPUTE_BACKEND=cpu'])]
+    if shard.get('report_backend'):
+        environment.append(f'CLOUD_COMPUTE_BACKEND_REPORT={BACKEND_REPORT}')
+    if cuda:
+        status['backend_requested'] = 'cuda'
     start = time.monotonic()
     stage = 'setup'
     try:
+        check_cancel(cancel)
         log(f'[{prefix}] preparing')
-        worker = ['python3', '-u', '-c', WORKER, str(shard['timeout_seconds']), json.dumps(shard['argv'])]
+        python = 'python3' if remote else sys.executable
+        argv = ([python, '-u', '-c', RUN_STEPS, json.dumps(shard['steps'])]
+                if 'steps' in shard else shard['argv'])
+        worker = [python, '-u', '-c', WORKER, str(shard['timeout_seconds']), json.dumps(argv)]
         target = results / name
         if remote:
             work = f'{remote}/jobs/{name}'
             if mode == 'rolling':
                 stage = 'upload'
-                upload(host, root, work, [(file, file) for file in shard['inputs']])
+                upload(host, root, work, shard_inputs(shard), cancel=cancel)
             stage = 'command'
             completion = uuid4().hex
             worker.extend([completion, reservation or '', host_probe.WORKER_MARKER])
-            command = remote_cd(work, 'cp -R ../../base/. . && ' + shlex.join(['env', 'PYTHONUNBUFFERED=1', *worker]))
+            if cancel is not None:
+                environment.append('CLOUD_COMPUTE_CANCEL_ON_DISCONNECT=1')
+            command = remote_cd(work, 'cp -R ../../base/. . && ' + shlex.join([*environment, *worker]))
             command_start = time.monotonic()
             status['exit_code'] = stream([*SSH, '--', host['ssh'], command], prefix, completion=completion,
-                                         timeout=shard['timeout_seconds'] + min(30, host['operation_timeout']))
+                                         timeout=shard['timeout_seconds'] + min(30, host['operation_timeout']),
+                                         cancel=cancel)
+            if status['exit_code'] is None:
+                raise AttemptCanceled
             status['command_seconds'] = round(time.monotonic() - command_start, 3)
             if status['exit_code'] == 0 and shard['outputs']:
                 stage = 'download'
                 pack = shlex.join(['python3', '-c', PACK_OUTPUT, json.dumps(shard['outputs'])])
                 with tempfile.TemporaryFile() as data:
-                    ssh(host, remote_cd(work, pack), stdout=data, check=True)
+                    started = time.monotonic()
+                    ssh(host, remote_cd(work, pack), stdout=data, check=True, cancel=cancel)
+                    elapsed = time.monotonic() - started
+                    size = data.seek(0, os.SEEK_END)
                     data.seek(0)
-                    collect(data, shard['outputs'], target)
+                    collect(data, shard['outputs'], target, cancel=cancel)
+                    observe_transfer(host, 'down', size, elapsed)
         else:
             work = local / name
             work.mkdir()
-            for file in shared + shard['inputs']:
-                destination = work / file
+            for source, name_at_worker in [(file, file) for file in shared] + shard_inputs(shard):
+                destination = work / name_at_worker
                 destination.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(regular(root, file), destination)
-            worker[0] = sys.executable
+                shutil.copy2(regular(root, source), destination)
             stage = 'command'
             command_start = time.monotonic()
             if cancel is None:
-                status['exit_code'] = stream(['env', 'PYTHONUNBUFFERED=1', *worker], prefix, cwd=work)
+                status['exit_code'] = stream([*environment, *worker], prefix, cwd=work)
             else:
-                status['exit_code'] = stream(['env', 'PYTHONUNBUFFERED=1', *shard['argv']], prefix,
+                status['exit_code'] = stream([*environment, *argv], prefix,
                                              cwd=work, timeout=shard['timeout_seconds'], cancel=cancel)
                 if status['exit_code'] is None:
-                    return {**status, 'state': 'canceled'}
+                    raise AttemptCanceled
             status['command_seconds'] = round(time.monotonic() - command_start, 3)
             if status['exit_code'] == 0:
                 stage = 'collect'
@@ -928,6 +1577,16 @@ def run_shard(host, root, shared, shard, mode, remote, local, results, reservati
         status['state'] = 'succeeded' if status['exit_code'] == 0 else 'failed'
         if status['state'] == 'failed':
             status.update(stage='command', failure_kind='script_exit')
+        elif shard.get('report_backend'):
+            with (target / BACKEND_REPORT).open('rb') as handle:
+                backend = handle.read(16).strip()
+            if backend != (b'cuda' if cuda else b'cpu'):
+                status.update(state='failed', stage='collect', failure_kind='backend_mismatch')
+            else:
+                status['backend_reported'] = backend.decode('ascii')
+    except AttemptCanceled:
+        shutil.rmtree(results / name, ignore_errors=True)
+        return {**status, 'state': 'canceled'}
     except EXECUTION_ERRORS as error:
         shutil.rmtree(results / name, ignore_errors=True)
         state = 'failed'
@@ -948,11 +1607,9 @@ class RollingDispatch:
         self.lock = Lock()
         self.hosts = [lane['host'] for lane in lanes]
         self.pending = [deque(lane['jobs']) for lane in lanes]
-        self.concurrency = {host['ssh']: min(host['slots'], len(job['jobs'])) for host in self.hosts}
+        self.concurrency = Counter(host['ssh'] for host in self.hosts)
         now = time.monotonic()
-        self.ready = [now if host['ssh'] == 'local' else
-                      now + host['setup_seconds'] + transfer(host, job['shared_bytes'], 'up')
-                      for host in self.hosts]
+        self.ready = [now + worker_startup(host, job) for host in self.hosts]
         self.queued = [sum(self.duration(host, shard) for shard in queue)
                        for host, queue in zip(self.hosts, self.pending)]
         self.headroom = None if budget is None else max(0, budget - estimated_cost)
@@ -1001,13 +1658,15 @@ class RollingDispatch:
 
 
 def execute(root, job, selected, output, report, policy, sample_worker, reservations, *, config=None, first_check=False,
-            planning=None):
+            planning=None, results=None):
     start = time.monotonic()
-    output.mkdir(exist_ok=True, parents=True)
-    results = Path(tempfile.mkdtemp(prefix='run-', dir=output)).resolve()
+    stage_run = results is not None
+    if not stage_run:
+        output.mkdir(exist_ok=True, parents=True)
+        results = Path(tempfile.mkdtemp(prefix='run-', dir=output)).resolve()
+        log(f'Results: {results}')
     progress = results / '.status'
-    progress.mkdir()
-    log(f'Results: {results}')
+    progress.mkdir(exist_ok=True)
 
     def save_status(status):
         target = progress / (status['id'] + '.json')
@@ -1021,64 +1680,130 @@ def execute(root, job, selected, output, report, policy, sample_worker, reservat
 
     def still_enabled(name):
         return name == 'local' or dispatch_profile is None or name in active_worker_names(dispatch_profile)
-
+    if job.get('optimize') == 'fastest':
+        saving = 0
     planning = planning or {}
+
+    def publish_notice(notice):
+        report['notice'] = notice
+        pending = results / '.notice.tmp'
+        pending.write_text(notice, encoding='utf-8')
+        pending.replace(results / '.notice')
+
+    if 'notice' in report:
+        publish_notice(report['notice'])
+
     trial_aliases = planning.get('trial_aliases', ())
+    cpu_fallback = planning.get('cpu_fallback')
     probe_hosts_for_trial = [host for host in hosts if host['ssh'] in trial_aliases]
-    cancel_trial, stop_probe, first_dispatched = Event(), Event(), Event()
+    stop_probe, first_dispatched = Event(), Event()
     trial_lock = Lock()
-    trial_started, trial_finished = {}, set()
+    trial_started, trial_winners, local_failures = {}, {}, {}
+    trial_done = {shard['id']: Event() for shard in job['jobs']} if probe_hosts_for_trial else {}
+    remote_failures = []
     switch = {}
 
+    def finish_attempt(status, staging, speculative):
+        name = status['id']
+        with trial_lock:
+            if status['state'] == 'succeeded' and name not in trial_winners:
+                if 'outputs' in status:
+                    target = results / name
+                    Path(status['outputs']).replace(target)
+                    status['outputs'] = str(target)
+                trial_winners[name] = save_status(status)
+                trial_done[name].set()
+                if len(trial_winners) == len(trial_done):
+                    stop_probe.set()
+            elif status['state'] not in ('succeeded', 'canceled'):
+                if speculative:
+                    remote_failures.append(status)
+                else:
+                    local_failures[name] = status
+        shutil.rmtree(staging / name, ignore_errors=True)
+
+    sample_aliases = set(planning.get('calibrate_workers', ()))
+
+    def calibrated_for(host, shards):
+        name = host['ssh']
+        return name not in sample_aliases or all(name in shard['worker_seconds'] for shard in shards)
+
     def assess_trial():
+        nonlocal budget
         first_dispatched.wait()
         if stop_probe.is_set():
             return
         try:
             started = time.monotonic()
             observation = planning.get('observation')
-            reused = observation_is_fresh(observation)
+            reused = observation_is_fresh(observation) and set(trial_aliases) <= {
+                item['host'] for item in observation['inspection']['machines']}
             inspection = (deepcopy(observation['inspection']) if reused else
-                          probe_hosts(local, probe_hosts_for_trial, include_local=False, stop=stop_probe,
-                                      timeout=planning.get('probe_timeout')))
+                          probe_hosts(local, probe_hosts_for_trial, stop=stop_probe,
+                                      local_snapshot=planning.get('local_snapshot'),
+                                      timeout=planning.get('probe_timeout'),
+                                      network_job=job if network_affects_plan(job) else None))
             probe_time = time.monotonic() - started
             if stop_probe.is_set():
                 return
-            report.update(probe=inspection, remote_probe_seconds=round(probe_time, 3))
+            report.update(probe=inspection, remote_probe_seconds=round(probe_time, 3),
+                          cuda_hosts=cuda_hosts(inspection['machines']))
             if reused:
                 report['remote_probe_reused'] = True
             try:
-                notice = check_availability(config, first_check=first_check,
-                                            observations=inspection['machines'], wait=False)['notice']
-                if notice:
-                    report['notice'] = notice
+                availability = check_availability(config, first_check=first_check,
+                                                  observations=inspection['machines'], wait=False)
+                if notice := availability['notice']:
+                    if (availability['environment_issues'] and not availability['available']
+                            and not availability['unchecked']):
+                        notice += ' 本次走本机。'
+                    publish_notice(notice)
             except (OSError, ValueError, TypeError, KeyError):
                 pass
+            if sample_aliases:
+                sample_hosts = [host for host in probe_hosts_for_trial if host['ssh'] in sample_aliases]
+                deadline = started + planning['probe_timeout']
+                samples, budget = calibrate_workers(root, job, sample_hosts, inspection, budget, deadline, stop_probe,
+                                                    still_enabled=still_enabled)
+                report['calibration'] = {'workers': samples}
+                for shard in job['jobs']:
+                    for alias, sample in samples.items():
+                        if sample['state'] == 'measured':
+                            seconds = shard['local_seconds'] * sample['command_seconds'] / job['calibration']['local_seconds']
+                            if math.isfinite(seconds) and seconds > 0:
+                                shard['worker_seconds'].setdefault(alias, seconds)
             with trial_lock, admission(True, wait=False):
                 if stop_probe.is_set():
                     return
-                pending = [shard for shard in job['jobs'] if shard['id'] not in trial_finished]
+                pending = [shard for shard in job['jobs'] if shard['id'] not in trial_winners]
                 if not pending:
                     return
                 batch = {**job, 'jobs': pending}
                 now = time.monotonic()
                 remaining = max(sum(max(0, shard['local_seconds'] - (now - trial_started.get(shard['id'], now)))
-                                    for shard in lane['jobs'] if shard['id'] not in trial_finished)
+                                    for shard in lane['jobs'] if shard['id'] not in trial_winners)
                                 for lane in selected['lanes'])
-                available = [host for host in available_workers(probe_hosts_for_trial, inspection, batch, prune=True)
-                             if still_enabled(host['ssh'])]
+                available = available_workers(probe_hosts_for_trial, inspection, batch, prune=True)
+                available = [host for host in available if still_enabled(host['ssh']) and calibrated_for(host, pending)]
                 alternative = plan(batch, selected['lanes'][0]['host'], available, budget, saving, dynamic)[0]
                 if alternative['mode'] == 'local' or alternative['estimated_seconds'] >= remaining * (1 - saving):
                     return
-                with ExitStack() as pending_reservations:
-                    reserve(alternative, pending_reservations)
-                    reservations.enter_context(pending_reservations.pop_all())
-                switch.update(route=alternative, local_remaining_seconds=round(remaining, 3))
-                cancel_trial.set()
+                lanes = [lane for lane in alternative['lanes'] if lane['host']['ssh'] != 'local']
+                mode = 'remote' if len({lane['host']['ssh'] for lane in lanes}) == 1 else 'split'
+                speculative = {**alternative, 'lanes': lanes, 'mode': mode,
+                               'dispatch': alternative['dispatch'] if mode == 'split' else 'fixed'}
+                speculative.pop('optimality', None)
+                speculative_batch = {**batch, 'jobs': [shard for lane in lanes for shard in lane['jobs']]}
+                reserve(speculative, race_reservations)
+                switch.update(selected=public(speculative), local_remaining_seconds=round(remaining, 3))
+            outcomes, additional_cost = execute_round(speculative_batch, speculative, trial=True, speculative=True)
+            if budget is not None:
+                budget = max(0, budget - speculative['estimated_cost'] - additional_cost)
+            remote_failures.extend(error for _, errors, _ in outcomes for error in errors if 'id' not in error)
         except (OSError, ValueError, TypeError, KeyError) as error:
             log(f'Background compute assessment ended: {type(error).__name__}')
 
-    def execute_round(batch, route, *, trial=False):
+    def execute_round(batch, route, *, trial=False, speculative=False):
         groups = {}
         for index, lane in enumerate(route['lanes']):
             groups.setdefault(lane['host']['ssh'], []).append((index, lane))
@@ -1098,6 +1823,8 @@ def execute(root, job, selected, output, report, policy, sample_worker, reservat
             removed = Event()
             retain = Event()
             with ExitStack() as stack:
+                staging = (Path(stack.enter_context(tempfile.TemporaryDirectory(prefix='.attempt-', dir=results)))
+                           if trial else results)
                 try:
                     if name == 'local':
                         local = Path(stack.enter_context(tempfile.TemporaryDirectory()))
@@ -1105,11 +1832,13 @@ def execute(root, job, selected, output, report, policy, sample_worker, reservat
                     else:
                         local = None
                         log(f'[{name}] staging {len(shards)} job(s)')
-                        options = {}
+                        options = {'cancel': stop_probe} if speculative else {}
                         if report.get('remote_probe_reused') and not replans:
                             options['recheck'] = tuple(lane['reservation'] for lane in lanes)
                         remote = prepare_remote(host, root, batch, batch['jobs'] if rolling else shards,
                                                 route['transfer'], stack, retain, **options)
+                except AttemptCanceled:
+                    return [], [], []
                 except STAGING_ERRORS as error:
                     stage = error.stage if isinstance(error, StagingFailure) else 'setup'
                     kind = error.kind if isinstance(error, StagingFailure) else failure_kind(error)
@@ -1122,36 +1851,42 @@ def execute(root, job, selected, output, report, policy, sample_worker, reservat
                     statuses = []
                     fixed = iter(lane['jobs'])
                     while not unavailable.is_set():
-                        if trial and cancel_trial.is_set():
-                            break
-                        shard = dispatcher.claim(index) if rolling else next(fixed, None)
-                        if shard is None:
+                        if speculative and stop_probe.is_set():
                             break
                         if not still_enabled(name):
                             removed.set()
                             unavailable.set()
                             break
+                        shard = dispatcher.claim(index) if rolling else next(fixed, None)
+                        if shard is None:
+                            break
                         options = {}
                         if trial:
                             with trial_lock:
-                                trial_started[shard['id']] = time.monotonic()
-                            first_dispatched.set()
-                            options['cancel'] = cancel_trial
+                                event = trial_done[shard['id']]
+                                if event.is_set():
+                                    continue
+                                if not speculative:
+                                    trial_started[shard['id']] = time.monotonic()
+                            if not speculative:
+                                first_dispatched.set()
+                            options['cancel'] = event
                         status = run_shard(host, root, batch['shared'], shard, route['transfer'],
-                                           remote, local, results, lane.get('reservation'), **options)
+                                           remote, local, staging, lane.get('reservation'),
+                                           cuda='cuda' in batch['requires'] and shard.get('backend') != 'cpu',
+                                           cpu_threads=max(1, int(batch['resources']['cpu_cores'])), **options)
                         if trial:
+                            finish_attempt(status, staging, speculative)
                             if status['state'] == 'canceled':
                                 statuses.append(status)
-                                break
-                            with trial_lock:
-                                trial_finished.add(shard['id'])
+                                continue
                         if 'remote_workspace' in status:
                             retain.set()
                         if remote and (status['state'] in ('unknown', 'not_started') or
                                        (status['state'] == 'result_unavailable' and
                                         status['failure_kind'] in ('timeout', 'ssh_unavailable'))):
                             unavailable.set()
-                        if status['state'] != 'not_started':
+                        if not trial and status['state'] != 'not_started':
                             save_status(status)
                         statuses.append(status)
                     return statuses
@@ -1174,30 +1909,30 @@ def execute(root, job, selected, output, report, policy, sample_worker, reservat
     statuses, replans = {}, []
     batch, route = job, selected
     if probe_hosts_for_trial:
-        assessment = Thread(target=assess_trial)
-        assessment.start()
-        try:
-            outcomes, _ = execute_round(batch, route, trial=True)
-        finally:
-            stop_probe.set()
-            first_dispatched.set()
-            assessment.join()
-        for finished, _, _ in outcomes:
-            statuses.update((status['id'], status) for status in finished)
-        if switch and len(statuses) < len(job['jobs']):
-            route = switch.pop('route')
-            route['lanes'] = [{**lane, 'jobs': pending} for lane in route['lanes']
-                              if (pending := [shard for shard in lane['jobs'] if shard['id'] not in statuses])]
-            names = {lane['host']['ssh'] for lane in route['lanes']}
-            route['mode'] = ('split' if len(names) > 1 else 'remote') if names - {'local'} else 'local'
-            if route['mode'] == 'local':
-                route.update(transfer='none', dispatch='fixed')
-            batch = {**job, 'jobs': [shard for shard in job['jobs'] if shard['id'] not in statuses]}
-            switch.update(selected=public(route), canceled=sorted(name for _, _, canceled in outcomes for name in canceled))
-            log('Switch: ' + json.dumps(switch, ensure_ascii=False))
-        else:
-            switch = {}
-            reservations.close()
+        with ExitStack() as race_reservations:
+            assessment = Thread(target=assess_trial)
+            assessment.start()
+            try:
+                outcomes, _ = execute_round(batch, route, trial=True)
+            except BaseException:
+                stop_probe.set()
+                for event in trial_done.values():
+                    event.set()
+                raise
+            finally:
+                first_dispatched.set()
+                if not local_failures:
+                    stop_probe.set()
+                assessment.join()
+        statuses.update(trial_winners)
+        statuses.update((name, save_status(status)) for name, status in local_failures.items() if name not in statuses)
+        if switch:
+            switch['canceled'] = sorted(name for _, _, canceled in outcomes for name in canceled)
+            switch['winners'] = sorted(name for name, status in trial_winners.items() if status['host'] != 'local')
+            if remote_failures:
+                switch['failures'] = remote_failures
+            log('Race: ' + json.dumps(switch, ensure_ascii=False))
+        reservations.close()
     while len(statuses) < len(job['jobs']):
         failures = []
         try:
@@ -1207,14 +1942,14 @@ def execute(root, job, selected, output, report, policy, sample_worker, reservat
                 failures.extend(errors)
         finally:
             reservations.close()
+        if budget is not None:
+            budget = max(0, budget - route['estimated_cost'] - additional_cost)
         pending = [shard for shard in job['jobs'] if shard['id'] not in statuses]
         if not pending:
             break
         failed_hosts = {failure['host'] for failure in failures}
-        remaining_hosts = [host for host in remaining_hosts if host['ssh'] not in failed_hosts
-                           and still_enabled(host['ssh'])]
-        if budget is not None:
-            budget = max(0, budget - route['estimated_cost'] - additional_cost)
+        remaining_hosts = [host for host in remaining_hosts if
+                           host['ssh'] not in failed_hosts and still_enabled(host['ssh']) and calibrated_for(host, pending)]
         batch = {**job, 'jobs': pending}
         retry = {'failures': failures, 'jobs': [shard['id'] for shard in pending]}
         replans.append(retry)
@@ -1223,12 +1958,25 @@ def execute(root, job, selected, output, report, policy, sample_worker, reservat
                 raise ValueError('Pinned sample requires the original SSH worker')
             if not failed_hosts or 'local' in failed_hosts:
                 raise ValueError('No safe route for work that has not started')
-            inspection = probe_hosts(local, remaining_hosts, include_local=False) if remaining_hosts else None
+            inspection = (probe_hosts(local, remaining_hosts, include_local=False,
+                                      network_job=batch if network_affects_plan(batch) else None)
+                          if remaining_hosts else None)
             with admission(bool(remaining_hosts)):
                 available = available_workers(remaining_hosts, inspection, batch, prune=True) if inspection else []
                 if inspection:
                     retry['probe'] = inspection
-                route = plan(batch, local_for_job(local, batch)[0], available, budget, saving, dynamic)[0]
+                try:
+                    route = plan(batch, local_for_job(local, batch)[0], available, budget, saving, dynamic)[0]
+                except NoEligiblePlan:
+                    if cpu_fallback is None:
+                        raise
+                    # Keep staged inputs and restore the original CPU timings for pending shards.
+                    cpu_shards = {shard['id']: shard for shard in cpu_fallback['jobs']}
+                    batch = {**batch, 'requires': cpu_fallback['requires'], 'jobs': [
+                        {**shard, **{key: cpu_shards[shard['id']][key] for key in ('local_seconds', 'worker_seconds')}}
+                        for shard in pending]}
+                    route = plan(batch, local_for_job(local, batch)[0], [], budget, saving, dynamic)[0]
+                    retry['backend'] = 'cpu'
                 reserve(route, reservations)
             retry['selected'] = public(route)
             log('Replan: ' + json.dumps(retry['selected'], ensure_ascii=False))
@@ -1240,19 +1988,143 @@ def execute(root, job, selected, output, report, policy, sample_worker, reservat
                 statuses[shard['id']] = save_status(status)
             break
 
+    if probe_hosts_for_trial and first_check and 'notice' not in report:
+        try:
+            notice = check_availability(config, probe_remote=False, first_check=True, wait=False)['notice']
+            if notice:
+                publish_notice(notice)
+        except (OSError, ValueError, TypeError, KeyError):
+            pass
     finished = [statuses[key] for key in sorted(statuses)]
     summary = {'directory': str(results), 'elapsed_seconds': round(time.monotonic() - start, 3),
                'selected': public(selected), 'jobs': finished, 'replans': replans}
     summary['planning_seconds'] = report['planning_seconds']
+    if 'estimated_delivery_seconds' in report:
+        summary['estimated_delivery_seconds'] = report['estimated_delivery_seconds']
     summary['total_seconds'] = round(summary['planning_seconds'] + summary['elapsed_seconds'], 3)
     if switch:
         summary['switch'] = switch
-    for key in ('probe', 'notice', 'background_evaluation', 'remote_probe_seconds', 'remote_probe_reused'):
+    for key in ('probe', 'notice', 'background_evaluation', 'remote_probe_seconds', 'remote_probe_reused',
+                'calibration', 'uncalibrated_workers', 'task_structure', 'cuda_hosts', 'backend',
+                'cuda_local_reference_provisional', 'backend_comparison'):
         if key in report:
             summary[key] = report[key]
+    if stage_run:
+        summary['remaining_estimated_budget'] = budget
+        return summary
+    return write_summary(results, summary)
+
+
+def stage_inputs(root, stage_root, job, parent_status):
+    def link(source, destination):
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            os.link(source, destination)
+        except OSError:
+            shutil.copy2(source, destination)
+
+    static = set(job['shared']) | {name for shard in job['jobs'] for name in shard['inputs']}
+    if job.get('calibration'):
+        static.update(job['calibration']['inputs'])
+    for name in sorted(static):
+        link(regular(root, name), stage_root / name)
+    generated = Path(tempfile.mkdtemp(prefix='.generated-', dir=stage_root))
+    for shard in job['jobs']:
+        sources = {}
+        for index, (name, (parent, output)) in enumerate(shard['from_jobs'].items()):
+            source = regular(Path(parent_status[parent]['outputs']), output)
+            destination = generated / shard['id'] / str(index)
+            link(source, destination)
+            sources[name] = str(destination.relative_to(stage_root))
+            shard['input_bytes'] += source.stat().st_size + 512
+        shard['inputs'] = [*shard['inputs'], *sources]
+        shard['_input_sources'] = sources
+
+
+def execute_graph(root, job, selected, output, report, policy, reservations, *, config=None,
+                  allow_cloud=False, first_check=False, planning=None):
+    started = time.monotonic()
+    output.mkdir(exist_ok=True, parents=True)
+    results = Path(tempfile.mkdtemp(prefix='run-', dir=output)).resolve()
+    progress = results / '.status'
+    progress.mkdir()
+    completed, reports = {}, []
+    initial_report = report
+    local, hosts, budget, saving, dynamic = policy
+    config = default_profile(config)
+
+    def skip(shard, reason):
+        status = {'id': shard['id'], 'host': None, 'exit_code': None, 'state': 'not_started', 'error': reason}
+        completed[shard['id']] = status
+        pending = progress / (shard['id'] + '.tmp')
+        pending.write_text(json.dumps(status) + '\n')
+        pending.replace(progress / (shard['id'] + '.json'))
+
+    for index, stage in enumerate(job['_stages']):
+        stage_started = time.monotonic()
+        runnable = []
+        for shard in stage:
+            blocked = [parent for parent in shard['depends_on'] if completed[parent]['state'] != 'succeeded']
+            if blocked:
+                skip(shard, 'Failed dependencies: ' + ', '.join(blocked))
+            else:
+                runnable.append(shard)
+        if not runnable:
+            continue
+        batch = {**job, 'jobs': deepcopy(runnable)}
+        enabled = active_worker_names(config) if index and config is not None else None
+        current_hosts = hosts if enabled is None else [host for host in hosts if host['ssh'] in enabled]
+        current_policy = (local, current_hosts, budget, saving, dynamic)
+        with ExitStack() as stack:
+            batch_root = root
+            if any(shard['from_jobs'] for shard in runnable):
+                batch_root = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix='inputs-', dir=results)))
+                stage_inputs(root, batch_root, batch, completed)
+            current_reservations = reservations
+            if index:
+                planning = {}
+                current_reservations = stack.enter_context(ExitStack())
+                try:
+                    selected, report, batch = plan_stage(batch, config, allow_cloud, None, False, current_policy,
+                        current_reservations, False, True, planning)
+                except NoEligiblePlan as error:
+                    for shard in runnable:
+                        skip(shard, str(error))
+                    continue
+            else:
+                # The initial plan already holds references to the validated first-stage shards.
+                batch['jobs'] = runnable
+                if report['backend'] in ('cuda', 'mixed') and 'cuda' not in batch['requires']:
+                    batch['requires'] = [*batch['requires'], 'cuda']
+            result = execute(batch_root, batch, selected, output, report, current_policy, None,
+                             current_reservations, config=config, first_check=first_check and index == 0,
+                             planning=planning, results=results)
+        completed.update((item['id'], item) for item in result['jobs'])
+        stage_report = {key: result[key] for key in ('jobs', 'selected', 'backend', 'elapsed_seconds',
+            'planning_seconds', 'estimated_delivery_seconds', 'probe', 'cuda_hosts', 'switch', 'replans',
+            'cuda_local_reference_provisional', 'backend_comparison') if key in result}
+        stage_report['input_bytes'] = batch['shared_bytes'] + sum(shard['input_bytes'] for shard in batch['jobs'])
+        stage_report['wall_seconds'] = round(time.monotonic() - stage_started, 3)
+        reports.append(stage_report)
+        budget = result['remaining_estimated_budget']
+    elapsed = round(time.monotonic() - started, 3)
+    summary = {'directory': str(results), 'elapsed_seconds': elapsed,
+        'total_seconds': round(elapsed + initial_report['planning_seconds'], 3),
+        'planning_seconds': initial_report['planning_seconds'], 'task_structure': initial_report['task_structure'],
+        'selected': initial_report['selected'], 'initial_stage_only': True, 'stages': reports,
+        'jobs': [completed[name] for name in sorted(completed)],
+        'cuda_hosts': sorted({name for stage in reports for name in stage['cuda_hosts']})}
+    if 'notice' in report:
+        summary['notice'] = report['notice']
+    elif 'notice' in initial_report:
+        summary['notice'] = initial_report['notice']
+    return write_summary(results, summary)
+
+
+def write_summary(results, summary):
     (results / 'summary.json').write_text(json.dumps(summary, ensure_ascii=False, indent=2) + '\n')
     print(json.dumps(summary, ensure_ascii=False), flush=True)
-    return int(any(item['state'] != 'succeeded' for item in finished))
+    return int(any(item['state'] != 'succeeded' for item in summary['jobs']))
 
 
 def probe_candidates(job, local, hosts, budget, saving, dynamic, worker, local_route):
@@ -1262,8 +2134,35 @@ def probe_candidates(job, local, hosts, budget, saving, dynamic, worker, local_r
         return eligible, None
     if any(not shard['local_seconds'] for shard in job['jobs']):
         return [], None
+    if job.get('optimize') == 'fastest':
+        saving = 0
+        if network_affects_plan(job):
+            baseline = local_route['estimated_seconds']
+            # Transfer rates can change. Exclude workers only when compute and setup already lose.
+            eligible = [host for host in eligible if any(
+                command_fits(host, shard) and host['setup_seconds'] + compute_seconds(host, shard) < baseline
+                for shard in job['jobs'])]
+            return eligible, baseline / 4
+        if len(job['jobs']) > 1:
+            # A greedy forecast can miss a split. Only skip a worker if even its fastest
+            # eligible shard alone cannot beat the local route under the configured rates.
+            baseline = local_route['estimated_seconds']
+            eligible = [host for host in eligible if any(
+                command_fits(host, shard) and
+                worker_startup(host, job) +
+                compute_seconds(host, shard) + overhead(host, shard, 'bulk', 1) < baseline
+                for shard in job['jobs'])]
+            return eligible, baseline / 4
     # Use registered transfer rates and capacity ceilings, before incurring a live probe.
     forecast = [{**host, 'slots': host.get('slots') or min(128, len(job['jobs']))} for host in eligible]
+    if len(job['jobs']) == 1:
+        # A single shard cannot use multiple workers. Do not spend the probe budget on slower ones.
+        forecast = [host for host in forecast if plan(
+            job, local, [host], budget, saving, dynamic, probe_seconds=host['transfer_seconds'])[0]['mode'] != 'local']
+        if not forecast:
+            return [], None
+        aliases = {host['ssh'] for host in forecast}
+        eligible = [host for host in eligible if host['ssh'] in aliases]
     best = plan(job, local, forecast, budget, saving, dynamic,
                 probe_seconds=min(host['transfer_seconds'] for host in eligible))[0]
     if best['mode'] == 'local':
@@ -1280,25 +2179,121 @@ def observation_is_fresh(observation):
 
 def build_plan(manifest, config=None, allow_cloud=False, sample_worker=None, job_ids=(), check_hosts=False, *,
                policy=None, reservations=None, first_check=False, start_local=False, planning=None, observation=None):
-    started = time.monotonic()
     root, job = read_job(manifest)
     if job_ids:
         missing = set(job_ids) - {item['id'] for item in job['jobs']}
         if missing:
             raise ValueError(f'Unknown job IDs: {sorted(missing)}')
-        job['jobs'] = [item for item in job['jobs'] if item['id'] in job_ids]
+        wanted = set(job_ids)
+        for stage in reversed(task_stages(job['jobs'])):
+            for shard in stage:
+                if shard['id'] in wanted:
+                    wanted.update(shard['depends_on'])
+        job['jobs'] = [item for item in job['jobs'] if item['id'] in wanted]
+    stages = task_stages(job['jobs'])
+    if len(stages) > 1 and sample_worker is not None:
+        raise ValueError('A pinned sample must be independent')
     policy = policy or read_profile(default_profile(config), allow_cloud)
-    local, configured, budget, saving, dynamic = policy
-    local, _, local_snapshot = local_for_job(local, job)
+    first = {**job, 'jobs': stages[0]}
+    selected, report, chosen_job = plan_stage(first, config, allow_cloud, sample_worker, check_hosts,
+        policy, reservations, first_check, start_local, planning, observation)
+    report['task_structure'] = task_structure(stages)
+    if len(stages) > 1:
+        report['initial_stage_only'] = True
+        report['initial_stage_estimated_delivery_seconds'] = report.pop('estimated_delivery_seconds', None)
+        job['_stages'] = [chosen_job['jobs'], *stages[1:]]
+    else:
+        job = chosen_job
+    return root, job, selected, report
+
+
+def plan_stage(job, config, allow_cloud, sample_worker, check_hosts, policy, reservations,
+               first_check, start_local, planning, observation=None):
+    def choose(batch, start, cpu_job=None):
+        return plan_independent(batch, config, allow_cloud, sample_worker, check_hosts, policy,
+                                reservations, first_check, start, planning, observation, cpu_job=cpu_job)
+
+    automatic_cuda = [shard for shard in job['jobs'] if shard.get('backend') != 'cpu']
+    if job.get('backend') == 'auto' and 'cuda' not in job['requires'] and sample_worker is None and automatic_cuda:
+        # See which authorized workers can run this known CUDA-capable script. A probe
+        # for CPU timings must not screen out a machine's CUDA implementation.
+        shards = [{**shard, 'local_seconds': shard.get('cuda_local_seconds', shard['local_seconds']),
+                   'worker_seconds': shard['cuda_worker_seconds']} if shard.get('backend') != 'cpu' else shard
+                  for shard in job['jobs']]
+        candidate = {**job, 'jobs': shards, 'requires': [*job['requires'], 'cuda']}
+        candidate.pop('calibration', None)  # Its declared CPU reference is for the CPU route.
+        try:
+            selected, report = choose(candidate, False, cpu_job=job)
+        except NoEligiblePlan:
+            pass
+        else:
+            if not all('cuda_local_seconds' in shard for shard in automatic_cuda):
+                report['cuda_local_reference_provisional'] = True
+            if report['backend'] != 'cpu':
+                if planning is not None:
+                    planning['cpu_fallback'] = job
+                return selected, report, candidate
+            if (selected['mode'] == 'local' and start_local and job.get('restart_safe') and job.get('calibration')):
+                # The CPU-only path can launch the local job while it calibrates SSH workers.
+                selected, cpu_report = choose(job, start_local)
+                for key in ('notice', 'probe', 'backend_comparison', 'cuda_local_reference_provisional'):
+                    if key in report:
+                        cpu_report.setdefault(key, report[key])
+                cpu_report['cuda_hosts'] = sorted(set(cpu_report['cuda_hosts']) | set(report['cuda_hosts']))
+                for key in ('planning_seconds', 'estimated_delivery_seconds'):
+                    if key in cpu_report:
+                        cpu_report[key] = round(cpu_report[key] + report['planning_seconds'], 3)
+                report = cpu_report
+            return selected, report, job
+    selected, report = choose(job, start_local)
+    return selected, report, job
+
+
+def plan_independent(job, config, allow_cloud, sample_worker, check_hosts, policy, reservations,
+                     first_check, start_local, planning, observation=None, *, cpu_job=None):
+    started = time.monotonic()
+    local_profile, configured, budget, saving, dynamic = policy
+    local, _, local_snapshot = local_for_job(local_profile, job)
+    cpu_local = None
+    cpu_baseline = None
+    if cpu_job is not None and set(cpu_job['requires']) <= set(local_profile['tags']):
+        cpu_local, _, _ = local_for_job(local_profile, cpu_job)
+        if all(shard['local_seconds'] > 0 for shard in cpu_job['jobs']):
+            cpu_baseline = schedule(cpu_job, [cpu_local], 'rolling')
+    if 'cuda' in job['requires']:
+        # Evaluate configured hosts provisionally, then require a live driver observation.
+        configured = [{**host, 'tags': sorted(set(host['tags']) | {'cuda'})} for host in configured]
     local_route = (schedule(job, [local], 'rolling') if set(job['requires']) <= set(local['tags']) else None)
     hosts, probe_timeout = (probe_candidates(job, local, configured, budget, saving, dynamic, sample_worker, local_route)
                             if allow_cloud else ([], None))
+    if hosts and cpu_baseline and cpu_baseline['within_timeouts']:
+        cpu_probe_budget = cpu_baseline['estimated_seconds'] / 4
+        probe_timeout = cpu_probe_budget if probe_timeout is None else min(probe_timeout, cpu_probe_budget)
+    uncalibrated = []
+    if allow_cloud and job.get('optimize') == 'fastest' and local_route and sample_worker is None:
+        baseline = local_route['estimated_seconds']
+        uncalibrated = [host for host in configured if
+                        set(job['requires']) <= set(host['tags']) and
+                        host['setup_seconds'] + host['transfer_seconds'] < baseline and
+                        any(host['ssh'] not in shard['worker_seconds'] for shard in job['jobs'])]
+        sample = job.get('calibration')
+        if sample and uncalibrated and start_local and planning is not None and all(
+                shard['local_seconds'] > 0 for shard in job['jobs']):
+            # Keep the local head start. Skip samples whose measured local cost and startup
+            # leave no time to evaluate or switch before the local route finishes.
+            candidates = [host for host in uncalibrated if
+                          sample['local_seconds'] + host['setup_seconds'] + host['transfer_seconds'] < baseline / 4]
+            if candidates:
+                by_alias = {host['ssh']: host for host in hosts + candidates}
+                hosts, probe_timeout = list(by_alias.values()), min(baseline / 4, SSH_PROBE_TIMEOUT_SECONDS)
+                planning['calibrate_workers'] = tuple(host['ssh'] for host in candidates)
     key = hashlib.sha256(json.dumps((job, policy, check_hosts, sample_worker, tuple(host['ssh'] for host in hosts)),
                                    sort_keys=True).encode()).hexdigest() if hosts and (planning is not None or observation) else None
     reuse = bool(key and observation_is_fresh(observation) and observation['key'] == key)
     background = bool(start_local and hosts and local_route and sample_worker is None and job.get('restart_safe'))
     if background and planning is not None:
-        planning.update(trial_aliases=tuple(host['ssh'] for host in hosts), probe_timeout=probe_timeout)
+        planning.update(trial_aliases=tuple(host['ssh'] for host in hosts), probe_timeout=probe_timeout,
+                        local_snapshot=local_snapshot)
     if background:
         hosts = []
     running = reservations is not None
@@ -1307,7 +2302,9 @@ def build_plan(manifest, config=None, allow_cloud=False, sample_worker=None, job
         inspection = deepcopy(observation['inspection'])
     else:
         inspection = (probe_hosts(local, hosts, local_snapshot=None if check_hosts else local_snapshot,
-                                  timeout=probe_timeout) if hosts or check_hosts else None)
+                                  timeout=probe_timeout,
+                                  network_job=job if network_affects_plan(job) else None)
+                      if hosts or check_hosts else None)
     probe_seconds = (observation['seconds'] if reuse else time.monotonic() - probe_start) if hosts else 0
     if planning is not None:
         if reuse:
@@ -1315,15 +2312,35 @@ def build_plan(manifest, config=None, allow_cloud=False, sample_worker=None, job
         elif hosts:
             planning['observation'] = {'key': key, 'measured_at': probe_start, 'seconds': probe_seconds,
                                        'inspection': deepcopy(inspection)}
+    cuda_comparison = None
     with admission(running and bool(hosts)):
         observations = inspection['machines'] if inspection else []
+        probed_hosts = hosts
         if hosts:
             hosts = available_workers(hosts, inspection, job, prune=running)
         try:
             selected, candidates, baseline, estimated = plan(
                 job, local, hosts, budget, saving, dynamic, worker=sample_worker, probe_seconds=probe_seconds)
-        except ValueError as error:
-            raise plan_error(error, inspection) from error
+        except NoEligiblePlan as error:
+            if cpu_local is None:
+                raise plan_error(error, inspection, local_snapshot.get('capacity_state'), config, allow_cloud) from error
+            selected = None
+        if cpu_local is not None:
+            cpu_hosts = available_workers(probed_hosts, deepcopy(inspection), cpu_job, prune=running) if probed_hosts else []
+            try:
+                cpu_plan = plan(cpu_job, cpu_local, cpu_hosts, budget, saving, dynamic, probe_seconds=probe_seconds)
+            except NoEligiblePlan as error:
+                if selected is None:
+                    raise plan_error(error, inspection, local_snapshot.get('capacity_state'), config, allow_cloud) from error
+            else:
+                cpu_route, _, _, cpu_estimated = cpu_plan
+                cuda_comparison = {'cpu_seconds': modeled_seconds(cpu_route, probe_seconds) if cpu_estimated else None,
+                                   'cuda_seconds': modeled_seconds(selected, probe_seconds) if selected else None}
+                if selected is None or (cpu_estimated and cuda_comparison['cpu_seconds'] < cuda_comparison['cuda_seconds']):
+                    selected, candidates, baseline, estimated = cpu_plan
+                    job = cpu_job
+        if background and 'optimality' in selected:
+            selected = {key: value for key, value in selected.items() if key != 'optimality'}
         if running:
             reserve(selected, reservations)
     baseline_seconds = baseline['estimated_seconds'] if baseline and estimated else None
@@ -1333,26 +2350,50 @@ def build_plan(manifest, config=None, allow_cloud=False, sample_worker=None, job
               'remote_probe_seconds': round(probe_seconds, 3),
               'estimated_saving': (1 - (selected['estimated_seconds'] + cloud_seconds) / baseline_seconds
                                    if baseline_seconds else None)}
+    if cuda_comparison is not None:
+        report['backend_comparison'] = cuda_comparison
+    if uncalibrated:
+        report['uncalibrated_workers'] = [host['ssh'] for host in uncalibrated]
     if inspection:
         report['probe'] = inspection
     if reuse and not background:
         report['remote_probe_reused'] = True
-    if hosts or (allow_cloud and not configured and (first_check or not local_route)) or (
-            inspection and any(item['host'] != 'local' for item in observations)):
-        # Reuse the full probe for availability notices, without a separate SSH check.
+    live = bool(hosts or (inspection and any(item['host'] != 'local' for item in observations)))
+    if allow_cloud or (not background and (inspection or local_snapshot.get('cuda_devices'))):
+        # Record configuration changes without SSH when the forecast already rules out cloud.
+        if not any(item['host'] == 'local' for item in observations) and 'cuda_devices' in local_snapshot:
+            observations = [*observations, {'host': 'local', 'reachable': True, **local_snapshot}]
         try:
-            availability = check_availability(config, first_check=first_check, observations=observations)
+            availability = check_availability(config, probe_remote=live, first_check=first_check,
+                                              observations=observations, wait=False, report_cloud=allow_cloud)
         except (OSError, ValueError, TypeError, KeyError):
             availability = {}
-        if availability.get('notice'):
+        if availability.get('environment_issues'):
             report['notice'] = availability['notice']
+            if selected['mode'] == 'local' and not background:
+                report['notice'] += ' 本次走本机。'
+        elif not background and availability.get('notice') and (live or first_check or availability['config_changed']
+                                                                 or availability['cuda_hosts']):
+            report['notice'] = availability['notice']
+    observed = (inspection or {}).get('machines', [])
+    if not any(item['host'] == 'local' for item in observed):
+        observed = [*observed, {'host': 'local', 'reachable': True, **local_snapshot}]
+    report['cuda_hosts'] = cuda_hosts(observed)
+    report['backend'] = 'cpu'
+    if 'cuda' in job['requires']:
+        report['backend'] = 'mixed' if any(shard.get('backend') == 'cpu' for shard in job['jobs']) else 'cuda'
     report['planning_seconds'] = round(time.monotonic() - started, 3)
+    if job.get('optimize') == 'fastest' and estimated:
+        # Include the probe once, even when submit and the worker reuse the same observation.
+        before_runner = probe_seconds if reuse and not background else 0
+        report['estimated_delivery_seconds'] = round(
+            before_runner + report['planning_seconds'] + selected['estimated_seconds'], 3)
     if background:
         report['background_evaluation'] = True
-    return root, job, selected, report
+    return selected, report
 
 
-def plan_error(error, inspection):
+def plan_error(error, inspection, local_state=None, config=None, allow_cloud=False):
     unavailable = [f'{machine["host"]} ({machine["failure_kind"]})'
                    for machine in (inspection or {}).get('machines', [])
                    if machine['host'] != 'local' and not machine['reachable']]
@@ -1363,6 +2404,16 @@ def plan_error(error, inspection):
     constrained = [item['host'] for item in (inspection or {}).get('machines', [])
                    if item.get('capacity_state') == 'resource_headroom']
     details = []
+    if allow_cloud:
+        profile = {}
+        try:
+            if configured := default_profile(config):
+                profile = json.loads(configured.read_text())
+        except (OSError, ValueError):
+            pass
+        issues = environment_issues(profile if isinstance(profile, dict) else {}, (inspection or {}).get('machines'))
+        if issues:
+            details.append(environment_notice(issues))
     if unavailable:
         details.append(f'Unavailable SSH workers: {", ".join(unavailable)}.')
     if capped:
@@ -1371,7 +2422,17 @@ def plan_error(error, inspection):
         details.append(f'Available capacity already reserved: {", ".join(reserved)}.')
     if constrained:
         details.append(f'Insufficient resource headroom: {", ".join(constrained)}.')
-    return ValueError(' '.join([str(error), *details]))
+    no_cuda = [item['host'] for item in (inspection or {}).get('machines', [])
+               if item.get('capacity_state') == 'cuda_unavailable']
+    if no_cuda:
+        details.append(f'CUDA unavailable: {", ".join(no_cuda)}.')
+    if local_state == 'cuda_memory_insufficient':
+        details.append('Local CUDA device has insufficient total VRAM.')
+    undersized = [item['host'] for item in (inspection or {}).get('machines', [])
+                  if item['host'] != 'local' and item.get('capacity_state') == 'cuda_memory_insufficient']
+    if undersized:
+        details.append(f'Insufficient total CUDA VRAM: {", ".join(undersized)}.')
+    return type(error)(' '.join([str(error), *details]))
 
 
 def main():
@@ -1408,12 +2469,15 @@ def main():
             if args.manifest:
                 parser.error('probe does not take a manifest')
             local, hosts, *_ = read_profile(default_profile(args.config), args.remote)
-            print(json.dumps(probe_hosts(local, hosts), ensure_ascii=False, indent=2))
+            result = probe_hosts(local, hosts)
+            result['cuda_hosts'] = cuda_hosts(result['machines'])
+            print(json.dumps(result, ensure_ascii=False, indent=2))
             return 0
         if not args.manifest:
             parser.error('plan and run require a manifest')
         started = time.monotonic()
-        policy = read_profile(default_profile(args.config), args.allow_cloud)
+        config = default_profile(args.config)
+        policy = read_profile(config, args.allow_cloud)
         observation = None
         inherited_fd = os.environ.pop('CLOUD_COMPUTE_OBSERVATION_FD', None)
         if inherited_fd is not None:
@@ -1428,8 +2492,11 @@ def main():
             if args.mode == 'run':
                 log('Plan: ' + json.dumps(report['selected'], ensure_ascii=False))
                 report['planning_seconds'] = round(time.monotonic() - started, 3)
+                if '_stages' in job:
+                    return execute_graph(root, job, selected, args.output, report, policy, reservations,
+                        config=config, allow_cloud=args.allow_cloud, first_check=args.first_check, planning=planning)
                 return execute(root, job, selected, args.output, report, policy, args.sample_worker, reservations,
-                               config=args.config, first_check=args.first_check, planning=planning)
+                               config=config, first_check=args.first_check, planning=planning)
         print(json.dumps(report, ensure_ascii=False, indent=2))
         return 0
     except (ValueError, OSError, KeyError, TypeError) as error:

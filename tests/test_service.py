@@ -27,7 +27,9 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
             options = Namespace(workspace=root, config=None, allow_submit=True,
                                 allow_cloud=True, allow_probe=False)
             with patch.object(service_control, '__file__', str(shared / 'service_control.py')):
-                arguments = plistlib.loads(service_control.plist_for(options))['ProgramArguments']
+                launch = plistlib.loads(service_control.plist_for(options))
+                arguments = launch['ProgramArguments']
+                self.assertEqual(launch['ProcessType'], 'Interactive')
             shared.unlink()
             shared.symlink_to(new)
             self.assertEqual(Path(arguments[1]).resolve(), new / 'mcp_server.py')
@@ -52,6 +54,23 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
                 service_control.migrate_shared_entry()
             base['ProgramArguments'][1] = str(shared / 'mcp_server.py')
             self.assertEqual(plistlib.loads(plist.read_bytes()), base)
+
+    def test_migration_updates_existing_compute_service_and_preserves_explicit_policy(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            shared, plist = root / 'shared', root / 'service.plist'
+            shared.mkdir()
+            (shared / 'mcp_server.py').touch()
+            base = {'ProgramArguments': [sys.executable, str(shared / 'mcp_server.py'), '--allow-cloud'],
+                    'WorkingDirectory': str(root)}
+            with patch.object(service_control, 'PLIST', plist), \
+                    patch.object(service_control, 'SHARED', shared), \
+                    patch.object(service_control, '__file__', str(shared / 'service_control.py')):
+                for old, expected in (({}, 'Interactive'), ({'ProcessType': 'Adaptive'}, 'Adaptive')):
+                    config = {**base, **old}
+                    plist.write_bytes(plistlib.dumps(config))
+                    service_control.migrate_shared_entry()
+                    self.assertEqual(plistlib.loads(plist.read_bytes()), {**config, 'ProcessType': expected})
 
     def test_stop_waits_until_launchd_unloads_old_service(self):
         with tempfile.TemporaryDirectory() as root, \

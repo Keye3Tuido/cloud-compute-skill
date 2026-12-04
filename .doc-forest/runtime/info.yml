@@ -4,7 +4,7 @@ contents_summary: "任务选路、容量预留、主机接入、负载采集与�
 entry: "cloud_compute.py"
 files:
   - name: "cloud_compute.py"
-    purpose: "校验任务清单，估算符合时限的路径，预留容量并调度独立分片"
+    purpose: "校验任务依赖，比较本机与云端交付时间，预留容量并分阶段执行"
     core: true
   - name: "host_admin.py"
     purpose: "发现 SSH 别名，探测环境，执行准备配方并登记主机"

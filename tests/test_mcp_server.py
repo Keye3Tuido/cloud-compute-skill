@@ -89,6 +89,84 @@ class McpTests(unittest.IsolatedAsyncioTestCase):
         async with self.connect() as session:
             self.assertEqual((await self.call(session, 'compute_status', job_id=job_id))['state'], 'succeeded')
 
+    async def test_submit_same_worker_steps_in_one_call(self):
+        self.manifest.write_text(json.dumps({'jobs': [{'id': 'chain', 'steps': [
+            ['python3', '-c', 'from pathlib import Path as P; P("intermediate").write_text("done")'],
+            ['python3', '-c', 'from pathlib import Path as P; P("out.txt").write_text(P("intermediate").read_text())'],
+        ], 'outputs': ['out.txt']}]}))
+        async with self.connect() as session:
+            submitted = await self.call(session, 'compute_submit', manifest='job.json')
+            for _ in range(100):
+                status = await self.call(session, 'compute_status', job_id=submitted['job_id'])
+                if status['state'] != 'running':
+                    break
+                await asyncio.sleep(0.05)
+            self.assertEqual(status['state'], 'succeeded', status)
+            outputs = Path(status['jobs'][0]['outputs'])
+            self.assertEqual((outputs / 'out.txt').read_text(), 'done')
+            self.assertFalse((outputs / 'intermediate').exists())
+
+    async def test_submit_dependency_graph_resolves_parents_and_collects_merge(self):
+        job = json.loads(self.manifest.read_text())
+        job['jobs'].append({'id': 'merge', 'argv': ['python3', '-c',
+            'from pathlib import Path as P; P("out.txt").write_text(P("first").read_text() + P("second").read_text())'],
+            'outputs': ['out.txt'], 'from_jobs': {'first': ['one', 'out.txt'], 'second': ['two', 'out.txt']},
+            'local_seconds': 1})
+        self.manifest.write_text(json.dumps(job))
+        async with self.connect() as session:
+            submission = await self.call(session, 'compute_submit', manifest='job.json', jobs=['merge'])
+            self.assertEqual(submission['task_structure']['stages'], [['one', 'two'], ['merge']])
+            self.assertTrue(submission['initial_stage_only'])
+            for _ in range(100):
+                status = await self.call(session, 'compute_status', job_id=submission['job_id'])
+                if status['state'] != 'running':
+                    break
+                await asyncio.sleep(.05)
+            self.assertEqual(status['state'], 'succeeded')
+            self.assertEqual(Path(status['directory'], 'merge/out.txt').read_text(), 'onetwo')
+            report = json.loads(Path(status['report']).read_text())
+            self.assertEqual(report['stages'][1]['input_bytes'], 1024 + len('onetwo'))
+
+    async def test_submit_calibrates_a_worker_rejected_by_its_generic_speed(self):
+        profile = json.loads(self.profile.read_text())
+        profile['hosts'][0].update(speedup=.01, setup_seconds=.01, transfer_seconds=.01)
+        self.profile.write_text(json.dumps(profile))
+        self.ssh.write_text('#!/bin/sh\nfor arg do command=$arg; done\n'
+                            'export TEST_REMOTE=1\nexec /bin/sh -c "$command"\n')
+        script = self.workspace / 'work.py'
+        script.write_text('import os, sys, time\nfrom pathlib import Path\n'
+                          'if sys.argv[1] == "sample": time.sleep(.05)\n'
+                          'else:\n'
+                          '    if "TEST_REMOTE" not in os.environ: time.sleep(6)\n'
+                          '    Path("out.txt").write_text("same result")\n')
+        self.manifest.write_text(json.dumps({
+            'optimize': 'fastest', 'restart_safe': True, 'shared': ['work.py'],
+            'calibration': {'argv': ['python3', 'work.py', 'sample'], 'local_seconds': 1, 'timeout_seconds': 2},
+            'jobs': [{'id': 'full', 'argv': ['python3', 'work.py', 'full'], 'outputs': ['out.txt'],
+                      'local_seconds': 30, 'output_mb': .001}],
+        }))
+        async with self.connect('--allow-cloud', fixed_profile=True) as session:
+            # Keep calibration and reservations isolated from the installed service.
+            fixed = self.workspace.parent / '.config/cloud-compute-skill/profile.json'
+            fixed.parent.mkdir(parents=True)
+            fixed.write_text(self.profile.read_text())
+            request = dict(manifest='job.json', use_cloud=True)
+            plan = await self.call(session, 'compute_plan', **request)
+            self.assertEqual(plan['selected']['mode'], 'local')
+            self.assertEqual(plan['uncalibrated_workers'], ['demo'])
+            submitted = await self.call(session, 'compute_submit', **request)
+            self.assertTrue(submitted['background_evaluation'])
+            for _ in range(150):
+                status = await self.call(session, 'compute_status', job_id=submitted['job_id'])
+                if status['state'] != 'running':
+                    break
+                await asyncio.sleep(.05)
+            self.assertEqual(status['state'], 'succeeded', status)
+            self.assertEqual(status['jobs'][0]['host'], 'demo')
+            self.assertEqual(Path(status['jobs'][0]['outputs'], 'out.txt').read_text(), 'same result')
+            report = json.loads(Path(status['report']).read_text())
+            self.assertGreater(report['calibration']['workers']['demo']['command_seconds'], 0)
+
     async def test_submission_can_be_recovered_by_request_id_after_reconnect(self):
         request = dict(manifest='job.json', jobs=['two'], request_id='ab' * 16)
         async with self.connect() as session:
@@ -120,7 +198,7 @@ class McpTests(unittest.IsolatedAsyncioTestCase):
             request = {'manifest': 'job.json', 'use_cloud': True}
             plan = await self.call(session, 'compute_plan', **request, first_check=True)
             self.assertEqual(plan['selected']['mode'], 'local')
-            self.assertNotIn('notice', plan)
+            self.assertIn('本次未探测', plan['notice'])
             submitted = await self.call(session, 'compute_submit', **request, first_check=True)
             job_id = submitted['job_id']
             for _ in range(60):
@@ -130,7 +208,111 @@ class McpTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.sleep(.05)
             self.assertEqual(status['state'], 'succeeded', status)
             self.assertEqual(submitted['plan']['mode'], 'local')
+            self.assertIn('本次未探测', submitted['notice'])
+            profile = json.loads(self.profile.read_text())
+            profile['hosts'][0]['down_mbps'] = 90
+            self.profile.write_text(json.dumps(profile))
+            changed = await self.call(session, 'compute_plan', **request)
+            self.assertIn('配置已更新', changed['notice'])
+            same = await self.call(session, 'compute_plan', **request)
+            self.assertNotIn('notice', same)
         self.assertFalse(called.exists())
+
+    async def test_environment_pending_is_reported_on_every_authorized_submission(self):
+        called = self.workspace / 'ssh-called'
+        self.ssh.write_text(f'#!/bin/sh\ntouch "{called}"\nexit 255\n')
+        pending = {'ssh': 'demo', 'authorization': 'authorized', 'attention': 'environment_needed',
+                   'environment_missing': ['python3']}
+        self.profile.write_text(json.dumps({'hosts': [], 'inactive_hosts': [pending]}))
+        async with self.connect('--allow-cloud') as session:
+            check = await self.call(session, 'compute_check')
+            self.assertIn('demo', check['notice'])
+            self.assertIn('python3', check['notice'])
+            self.assertEqual(check['available'], [])
+            request = {'manifest': 'job.json', 'use_cloud': True}
+            for _ in range(2):
+                submit = await self.call(session, 'compute_submit', **request)
+                self.assertEqual(submit['plan']['mode'], 'local')
+                self.assertIn('demo', submit['notice'])
+                self.assertIn('python3', submit['notice'])
+                self.assertIn('本机', submit['notice'])
+                for _ in range(60):
+                    status = await self.call(session, 'compute_status', job_id=submit['job_id'])
+                    if status['state'] != 'running':
+                        break
+                    await asyncio.sleep(.05)
+                self.assertEqual(status['state'], 'succeeded', status)
+                self.assertEqual(status['notice'], submit['notice'])
+            local = await self.call(session, 'compute_plan', manifest='job.json')
+            self.assertNotIn('notice', local)
+            needs_cloud_only = json.loads(self.manifest.read_text())
+            needs_cloud_only['requires'] = ['cuda']
+            self.manifest.write_text(json.dumps(needs_cloud_only))
+            blocked = await session.call_tool('compute_submit', request)
+            self.assertTrue(blocked.is_error)
+            self.assertIn('python3', str(blocked.content))
+        self.assertFalse(called.exists())
+
+    async def test_registered_worker_that_loses_python_reports_environment(self):
+        self.ssh.write_text('#!/bin/sh\nexit 127\n')
+        async with self.connect('--allow-cloud') as session:
+            check = await self.call(session, 'compute_check')
+            self.assertEqual(check['environment_issues'], {'demo': ['python3']})
+            plan = await self.call(session, 'compute_plan', manifest='job.json', use_cloud=True)
+            self.assertEqual(plan['selected']['mode'], 'local')
+            self.assertIn('python3', plan['notice'])
+
+    async def test_late_environment_failure_is_visible_in_status(self):
+        self.ssh.write_text('#!/bin/sh\nexit 127\n')
+        manifest = json.loads(self.manifest.read_text())
+        manifest['restart_safe'] = True
+        shard = manifest['jobs'][1]
+        shard['argv'][2] = 'import time; time.sleep(1); ' + shard['argv'][2]
+        self.manifest.write_text(json.dumps(manifest))
+        async with self.connect('--allow-cloud') as session:
+            submit = await self.call(session, 'compute_submit', manifest='job.json', jobs=['two'], use_cloud=True)
+            self.assertTrue(submit['background_evaluation'])
+            for _ in range(80):
+                status = await self.call(session, 'compute_status', job_id=submit['job_id'])
+                if status['state'] != 'running':
+                    break
+                await asyncio.sleep(.05)
+            self.assertEqual(status['state'], 'succeeded', status)
+            self.assertIn('demo（缺少 python3）', status['notice'])
+            self.assertIn('本次走本机', status['notice'])
+
+    async def test_status_carries_live_background_availability(self):
+        self.ssh.write_text(
+            '#!/bin/sh\nfor arg do command=$arg; done\n'
+            'case "$command" in\n'
+            '  *CUDA_PROBE*) echo \'{"os":"Linux","cuda_devices":1}\'; exit 0;;\n'
+            'esac\nexec /bin/sh -c "$command"\n')
+        manifest = json.loads(self.manifest.read_text())
+        manifest['restart_safe'] = True
+        shard = manifest['jobs'][1]
+        shard['argv'][2] = 'import time; time.sleep(3); ' + shard['argv'][2]
+        self.manifest.write_text(json.dumps(manifest))
+        async with self.connect('--allow-cloud') as session:
+            result = await self.call(session, 'compute_submit', manifest='job.json', jobs=['two'],
+                                     use_cloud=True, first_check=True)
+            self.assertTrue(result['background_evaluation'])
+            for _ in range(80):
+                status = await self.call(session, 'compute_status', job_id=result['job_id'])
+                if status.get('notice') or status['state'] != 'running':
+                    break
+                await asyncio.sleep(.05)
+            self.assertEqual(status['state'], 'running')
+            self.assertIn('云算力可用：demo', status['notice'])
+            self.assertNotIn('CUDA', status['notice'])
+            for _ in range(120):
+                status = await self.call(session, 'compute_status', job_id=result['job_id'])
+                if status['state'] != 'running':
+                    break
+                await asyncio.sleep(.05)
+            self.assertEqual(status['state'], 'succeeded', status)
+            self.assertIn('云算力可用：demo', status['notice'])
+            observed = await self.call(session, 'compute_probe', include_remote=True)
+            self.assertIn('demo', observed['cuda_hosts'])
 
     async def test_workspace_and_cloud_permissions(self):
         outside = self.workspace.parent / 'outside.json'
@@ -175,7 +357,7 @@ class McpTests(unittest.IsolatedAsyncioTestCase):
         capacity = self.workspace / 'capacity-count'
         self.ssh.write_text('#!/bin/sh\nfor arg do command=$arg; done\n'
                             'case "$command" in\n'
-                            f'  *" capacity-only cpu && mktemp"*) echo hit >> "{capacity}";;\n'
+                            f'  *" capacity-only cpu && workspace="*) echo hit >> "{capacity}";;\n'
                             f'  *"import platform"*) echo hit >> "{probes}";;\n'
                             'esac\n'
                             'exec /bin/sh -c "$command"\n')
@@ -197,9 +379,9 @@ class McpTests(unittest.IsolatedAsyncioTestCase):
         uploads = self.workspace / 'uploads'
         self.ssh.write_text('#!/bin/sh\nfor arg do command=$arg; done\n'
                             'case "$command" in\n'
-                            '  *" capacity-only cpu && mktemp"*)\n'
+                            '  *" capacity-only cpu && workspace="*)\n'
                             '    printf \'%s\\n\' \'{"os":"Linux","visible_cpus":4,"memory_available_bytes":0}\'\n'
-                            '    exec /bin/sh -c "${command##* && }";;\n'
+                            '    exec /bin/sh -c "workspace=${command#*workspace=}";;\n'
                             f'  *"tar -xf -"*) echo hit >> "{uploads}";;\n'
                             'esac\nexec /bin/sh -c "$command"\n')
         async with self.connect('--allow-cloud') as session:

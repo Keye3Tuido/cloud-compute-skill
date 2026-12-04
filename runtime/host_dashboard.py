@@ -283,6 +283,7 @@ class Dashboard:
             current.pop('registration_expires')
             if result['ready']:
                 current.update(authorization='authorized', **rates)
+                current.pop('environment_missing', None)
                 if rates and 'speedup' not in current:
                     current.update(speedup=1, speedup_source='task')
                 if probe.get('ready') and all(key in current for key in ('speedup', 'up_mbps', 'down_mbps')):
@@ -294,6 +295,8 @@ class Dashboard:
                         data.setdefault('hosts', []).append(current)
                 else:
                     current['attention'] = 'network_needed' if probe.get('ready') else 'environment_needed'
+                    if probe.get('missing'):
+                        current['environment_missing'] = probe['missing']
             else:
                 current['attention'] = result.get('attention', ATTENTION_AUTH)
         return {'ssh': name, 'authorization': current['authorization'], 'attention': current.get('attention')}

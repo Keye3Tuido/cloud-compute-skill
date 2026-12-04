@@ -23,10 +23,10 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 
 if __package__:
-    from .cloud_compute import build_plan, check_availability, default_profile, probe_hosts, read_profile
+    from .cloud_compute import build_plan, check_availability, cuda_hosts, default_profile, probe_hosts, read_profile
     from . import host_admin
 else:
-    from cloud_compute import build_plan, check_availability, default_profile, probe_hosts, read_profile
+    from cloud_compute import build_plan, check_availability, cuda_hosts, default_profile, probe_hosts, read_profile
     import host_admin
 
 
@@ -139,8 +139,10 @@ def create_server(workspace, config, allow_cloud, allow_probe=False, read_only=F
             raise ToolError('remote_probe_disabled: Enable --allow-probe in the service configuration for SSH checks.')
         try:
             local, hosts, *_ = read_profile(default_profile(config), include_remote)
-            return {**probe_hosts(local, hosts), 'workspace': str(workspace),
-                    'allow_cloud': allow_cloud, 'allow_probe': allow_probe or allow_cloud}
+            result = probe_hosts(local, hosts)
+            result['cuda_hosts'] = cuda_hosts(result['machines'])
+            return {**result, 'workspace': str(workspace), 'allow_cloud': allow_cloud,
+                    'allow_probe': allow_probe or allow_cloud}
         except (ValueError, OSError, KeyError, TypeError) as error:
             raise ToolError(str(error)) from error
 
@@ -218,9 +220,12 @@ def create_server(workspace, config, allow_cloud, allow_probe=False, read_only=F
     def compute_submit(manifest: str, use_cloud: bool = False, jobs: list[str] | None = None,
                        check_hosts: bool = False, request_id: str | None = None,
                        first_check: bool = False) -> dict[str, Any]:
-        """Start a trusted manifest. Supply a lowercase UUID v4 hex request_id and reuse it on retry.
+        """Submit a trusted manifest and let the service choose and execute the route.
 
-        The request ID is also the job ID for compute_status, even if this response is lost.
+        For authorized cloud work, the runner handles host probes and any declared calibration.
+        Submit known dependencies together. A shard may use steps to run consecutive commands
+        in one workspace and transfer only its declared outputs.
+        Supply a lowercase UUID v4 hex request_id and reuse it on retry or in compute_status.
         """
         if request_id is not None and not JOB_ID.fullmatch(request_id):
             raise ToolError('invalid_request_id: Use a 32-character lowercase hexadecimal UUID.')
@@ -242,7 +247,12 @@ def create_server(workspace, config, allow_cloud, allow_probe=False, read_only=F
             if (directory / 'run.lock').is_file():
                 raise ToolError('request_id_conflict: Use compute_status for the existing job.')
             path, plan, observation = request(manifest, use_cloud, jobs, check_hosts, first_check, start_local=True)
-            response = {'job_id': job_id, 'plan': plan['selected']}
+            response = {'job_id': job_id, 'plan': plan['selected'],
+                        'task_structure': plan['task_structure'], 'backend': plan['backend'],
+                        'cuda_hosts': plan['cuda_hosts']}
+            if plan.get('initial_stage_only'):
+                response['initial_stage_only'] = True
+                response['initial_stage_estimated_delivery_seconds'] = plan['initial_stage_estimated_delivery_seconds']
             if 'notice' in plan:
                 response['notice'] = plan['notice']
             if plan.get('background_evaluation'):
@@ -295,7 +305,7 @@ def create_server(workspace, config, allow_cloud, allow_probe=False, read_only=F
 
     @server.tool(annotations=read_hint, structured_output=True)
     def compute_status(job_id: str) -> dict[str, Any]:
-        """Return run state, completed shards, exit code and locally available artifact paths."""
+        """Return run state, completed shards, artifact paths and any background availability notice."""
         directory = run_path(job_id)
         current, exit_code = state(directory)
         artifacts = next((directory / 'artifacts').glob('run-*'), None)
@@ -303,9 +313,23 @@ def create_server(workspace, config, allow_cloud, allow_probe=False, read_only=F
         if artifacts is not None:
             finished_jobs = [json.loads(path.read_text()) for path in sorted((artifacts / '.status').glob('*.json'))]
         report = directory / 'report.json'
-        return {'job_id': job_id, 'state': current, 'exit_code': exit_code,
-                'jobs': finished_jobs, 'directory': str(artifacts) if artifacts else None,
-                'report': str(report) if exit_code in (0, 1) else None}
+        response = {'job_id': job_id, 'state': current, 'exit_code': exit_code,
+                    'jobs': finished_jobs, 'directory': str(artifacts) if artifacts else None,
+                    'report': str(report) if exit_code in (0, 1) else None}
+        if artifacts is not None:
+            try:
+                response['notice'] = (artifacts / '.notice').read_text(encoding='utf-8')
+            except FileNotFoundError:
+                pass
+        if response['report'] is not None:
+            try:
+                results = json.loads(report.read_text())
+                for key in ('task_structure', 'cuda_hosts'):
+                    if key in results:
+                        response[key] = results[key]
+            except (FileNotFoundError, json.JSONDecodeError):
+                pass
+        return response
 
     @server.tool(annotations=read_hint, structured_output=True)
     def compute_logs(job_id: str, offset: int = 0, max_bytes: int = 16384) -> dict[str, Any]:

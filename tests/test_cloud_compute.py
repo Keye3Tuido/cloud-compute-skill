@@ -95,6 +95,135 @@ class CloudComputeTests(unittest.TestCase):
                 self.assertEqual([(job['id'], job['host'], job['state']) for job in jobs],
                                  [('a', 'demo', 'succeeded'), ('b', 'local', 'succeeded')])
 
+    def test_dependency_plan_and_execution_transfer_declared_parent_output(self):
+        self.job['jobs'] = [
+            {**self.shard('merge'), 'depends_on': ['a', 'b'],
+             'from_jobs': {'left.txt': ['a', 'result.txt'], 'right.txt': ['b', 'result.txt']},
+             'argv': ['python3', '-c', 'from pathlib import Path as P; '
+                      'P("result.txt").write_text(P("left.txt").read_text() + P("right.txt").read_text())']},
+            self.shard('a'), self.shard('b'),
+        ]
+        graph = self.plan()['task_structure']
+        self.assertEqual(graph['stages'], [['a', 'b'], ['merge']])
+        self.assertEqual(graph['local_critical_path_seconds'], 200)
+        _, directory = self.run_job()
+        self.assertEqual((directory / 'merge/result.txt').read_text(), 'done adone b')
+
+    def test_dependency_cycle_is_rejected_before_running(self):
+        self.job['jobs'] = [dict(self.shard('a'), depends_on=['b']), dict(self.shard('b'), depends_on=['a'])]
+        result = self.cli('run')
+        self.assertEqual(result.returncode, 2)
+        self.assertIn('Dependency cycle', result.stderr)
+
+    def test_same_worker_steps_avoid_intermediate_transfers(self):
+        calls = self.root / 'pipeline-ssh-calls'
+        self.simulate_ssh('case "$command" in\n'
+                          f'  *"tar -xf -"*) echo upload >> "{calls}";;\n'
+                          f'  *"tarfile.open(fileobj=sys.stdout.buffer"*) echo download >> "{calls}";;\n'
+                          'esac\nsleep 0.04')
+        produce = ['python3', '-c', 'from pathlib import Path as P; '
+                   'P("data.bin").write_bytes(P("shared.txt").read_bytes() * 300_000)']
+        consume = ['python3', '-c', 'from pathlib import Path as P; import hashlib; '
+                   'P("result.txt").write_text(hashlib.sha256(P("data.bin").read_bytes()).hexdigest())']
+        self.job['shared'] = ['shared.txt']
+        self.job['jobs'] = [
+            dict(self.shard('produce'), argv=produce, outputs=['data.bin'], output_bytes=1_500_000),
+            dict(self.shard('consume'), argv=consume, from_jobs={'data.bin': ['produce', 'data.bin']}),
+        ]
+        separate, separate_dir = self.run_job('--allow-cloud')
+        self.assertEqual([job['host'] for job in json.loads(separate.stdout)['jobs']], ['demo', 'demo'])
+        self.assertEqual(calls.read_text().splitlines(), ['upload', 'download', 'upload', 'download'])
+        calls.unlink()
+
+        self.job['jobs'] = [{'id': 'consume', 'steps': [produce, consume], 'outputs': ['result.txt'],
+                             'local_seconds': 200}]
+        combined, combined_dir = self.run_job('--allow-cloud')
+        self.assertEqual(json.loads(combined.stdout)['jobs'][0]['host'], 'demo')
+        self.assertEqual(calls.read_text().splitlines(), ['upload', 'download'])
+        self.assertEqual((separate_dir / 'consume/result.txt').read_bytes(),
+                         (combined_dir / 'consume/result.txt').read_bytes())
+        self.assertFalse((combined_dir / 'consume/data.bin').exists())
+
+    def test_same_worker_steps_stop_after_failure_and_validate_commands(self):
+        fail = ['python3', '-c', 'import sys; sys.exit(7)']
+        later = ['python3', '-c', 'print("unexpected-step")']
+        self.job['jobs'] = [{'id': 'chain', 'steps': [fail, later]}]
+        result = self.cli('run')
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(json.loads(result.stdout)['jobs'][0]['exit_code'], 7)
+        self.assertNotIn('unexpected-step', result.stderr)
+        for fields in ({'steps': []}, {'steps': [['']]}, {'steps': ['python3']},
+                       {'steps': [later], 'argv': later}):
+            with self.subTest(fields=fields):
+                self.job['jobs'] = [{'id': 'chain', **fields}]
+                result = self.cli('plan')
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn('steps', result.stderr)
+
+    def test_auto_backend_requires_the_script_to_report_runtime_and_gets_cpu_threads(self):
+        self.job.update(backend='auto', resources={'cpu_cores': 2})
+        (self.root / 'script.py').write_text('import os\nfrom pathlib import Path\n'
+            'Path("result.txt").write_text(os.environ["CLOUD_COMPUTE_CPU_THREADS"])\n'
+            'Path(os.environ["CLOUD_COMPUTE_BACKEND_REPORT"]).write_text(os.environ["CLOUD_COMPUTE_BACKEND"])\n')
+        result, directory = self.run_job()
+        self.assertEqual((directory / 'a/result.txt').read_text(), '2')
+        self.assertIn(json.loads(result.stdout)['jobs'][0]['backend_reported'], ('cpu', 'cuda'))
+
+    def test_auto_backend_compares_actual_backend_estimates_even_with_a_cuda_device(self):
+        from unittest.mock import patch
+        from runtime.cloud_compute import build_plan
+
+        self.job['backend'] = 'auto'
+        self.job['jobs'][0].update(local_seconds=40, cuda_local_seconds=60)
+        self.invocation('plan')
+        args = (self.root / 'job.json', self.root / 'profile.json')
+        device = {'cuda_devices': 1, 'gpus': [{'vram_mib': 16384}]}
+        with (patch('runtime.cloud_compute.host_probe.collect', return_value=device),
+              patch('runtime.cloud_compute.state_path', return_value=self.root / 'state')):
+            _, _, _, report = build_plan(*args)
+            self.assertEqual(report['backend'], 'cpu')
+            self.assertEqual(report['cuda_hosts'], ['local'])
+            self.assertEqual(report['backend_comparison'], {'cpu_seconds': 40, 'cuda_seconds': 60})
+            self.job['jobs'][0]['cuda_local_seconds'] = 15
+            self.invocation('plan')
+            _, _, _, report = build_plan(*args)
+            self.assertEqual(report['backend'], 'cuda')
+            self.assertEqual(report['backend_comparison']['cuda_seconds'], 15)
+
+    def test_auto_cuda_setup_failure_retries_on_cpu_but_explicit_cuda_does_not(self):
+        self.job.update(backend='auto', optimize='fastest')
+        self.job['jobs'][0].update(cuda_local_seconds=500, cuda_worker_seconds={'demo': 1}, timeout_seconds=300)
+        self.profile['hosts'][0].update(setup_seconds=.01, transfer_seconds=.01)
+        self.simulate_ssh('case "$command" in\n'
+                          '  *CUDA_PROBE*) echo \'{"os":"Linux","visible_cpus":8,"cuda_devices":1}\'; exit 0;;\n'
+                          '  *mktemp*) exit 255;;\n'
+                          'esac')
+        (self.root / 'script.py').write_text(
+            'import os, sys\nfrom pathlib import Path\n'
+            'Path("result.txt").write_text(sys.argv[1])\n'
+            'Path(os.environ["CLOUD_COMPUTE_BACKEND_REPORT"]).write_text(os.environ["CLOUD_COMPUTE_BACKEND"])\n')
+        self.job['jobs'].append({**self.shard('b'), 'depends_on': ['a'], 'backend': 'cpu'})
+        result, directory = self.run_job('--allow-cloud')
+        report = json.loads(result.stdout)
+        first = report['stages'][0]
+        self.assertEqual(first['backend'], 'cuda')
+        self.assertEqual(first['replans'][0]['failures'][0]['stage'], 'setup')
+        self.assertEqual(first['replans'][0]['backend'], 'cpu')
+        self.assertEqual(first['jobs'][0]['backend_reported'], 'cpu')
+        self.assertEqual((directory / 'b/result.txt').read_text(), 'b')
+
+        self.job['requires'] = ['cuda']
+        self.job['jobs'].pop()
+        result = self.cli('run', '--allow-cloud')
+        self.assertIn(result.returncode, (0, 1), result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual(report['replans'][0]['failures'][0]['stage'], 'setup')
+        status = report['jobs'][0]
+        if status['state'] == 'succeeded':  # A local CUDA device is allowed if it exists.
+            self.assertEqual(status['backend_reported'], 'cuda')
+        else:
+            self.assertEqual(status['state'], 'not_started')
+
     def test_local_is_default_and_runs(self):
         self.assertEqual(self.plan()['selected']['mode'], 'local')
         result, directory = self.run_job()
@@ -108,7 +237,7 @@ class CloudComputeTests(unittest.TestCase):
         self.job['jobs'] = [self.shard(name, seconds=.471) for name in 'abcd']
         report = self.plan('--allow-cloud', '--check-hosts', '--first-check')
         self.assertEqual(report['selected']['mode'], 'local')
-        self.assertNotIn('notice', report)
+        self.assertIn('本次未探测', report['notice'])
         self.assertEqual(report['remote_probe_seconds'], 0)
         result, directory = self.run_job('--allow-cloud')
         self.assertEqual(json.loads(result.stdout)['selected']['mode'], 'local')
@@ -149,6 +278,224 @@ class CloudComputeTests(unittest.TestCase):
         self.assertGreater(report['remote_probe_seconds'], 0)
         self.assertGreater(report['probe']['machines'][1]['ssh_seconds'], 0)
 
+    def test_fastest_finds_better_schedule_and_reports_model_optimum(self):
+        self.profile['local_slots'] = 2
+        self.job['jobs'] = [self.shard(str(i), seconds) for i, seconds in enumerate((300, 300, 200, 200, 200))]
+        self.assertEqual(self.plan()['selected']['estimated_seconds'], 700)
+        self.job['optimize'] = 'fastest'
+        selected = self.plan()['selected']
+        self.assertEqual(selected['estimated_seconds'], 600)
+        self.assertEqual(selected['optimality']['lower_bound_seconds'], 600)
+        self.assertEqual(selected['optimality']['gap_seconds'], 0)
+        self.assertTrue(selected['optimality']['model_optimal'])
+
+    def test_fastest_reports_gap_when_search_is_limited(self):
+        from unittest.mock import patch
+        from runtime.cloud_compute import build_plan
+
+        self.profile['local_slots'] = 2
+        self.job.update(optimize='fastest', jobs=[self.shard(str(i), seconds)
+                        for i, seconds in enumerate((300, 300, 200, 200, 200))])
+        self.invocation('plan')
+        with patch('runtime.cloud_compute.FASTEST_MAX_STATES', 0):
+            _, _, _, report = build_plan(self.root / 'job.json', self.root / 'profile.json')
+        self.assertEqual(report['selected']['optimality'], {
+            'lower_bound_seconds': 600, 'gap_seconds': 100, 'model_optimal': False,
+        })
+
+    def test_fastest_considers_small_gains_and_keeps_budget(self):
+        self.job['optimize'] = 'fastest'
+        self.profile['min_saving'] = .8
+        self.profile['hosts'][0].update(speedup=1.3, setup_seconds=0, transfer_seconds=.01)
+        fastest = self.plan('--allow-cloud')['selected']
+        self.assertEqual(fastest['mode'], 'remote')
+        self.assertTrue(fastest['optimality']['model_optimal'])
+        self.profile['budget'] = 0
+        self.assertEqual(self.plan('--allow-cloud')['selected']['mode'], 'local')
+
+    def test_fastest_gives_the_faster_lane_more_work_and_keeps_large_output_local(self):
+        from runtime.cloud_compute import plan, read_job, read_profile
+
+        self.job.update(optimize='fastest', jobs=[self.shard(name) for name in 'abcd'])
+        for shard in self.job['jobs']:
+            shard.update(worker_seconds={'demo': 25}, output_mb=0)
+        self.job['jobs'][-1]['output_mb'] = 300
+        self.profile['hosts'][0].update(slots=1, speedup=.5, down_mbps=5, setup_seconds=.01,
+                                        transfer_seconds=.01, tags=[])
+        self.invocation('plan')
+        _, job = read_job(self.root / 'job.json')
+        local, hosts, budget, saving, dynamic = read_profile(self.root / 'profile.json', True)
+        selected, *_ = plan(job, local, hosts, budget, saving, dynamic)
+        self.assertEqual(selected['mode'], 'split')
+        self.assertEqual(selected['estimated_seconds'], 100)
+        self.assertEqual({lane['host']['ssh']: {shard['id'] for shard in lane['jobs']}
+                          for lane in selected['lanes']}, {'local': {'d'}, 'demo': {'a', 'b', 'c'}})
+
+    def test_fastest_counts_foreground_connection_time_in_route_comparison(self):
+        from runtime.cloud_compute import plan, read_job, read_profile
+
+        self.job.update(optimize='fastest')
+        self.job['jobs'][0].update(local_seconds=20, worker_seconds={'demo': 19})
+        self.profile['hosts'][0].update(setup_seconds=0, transfer_seconds=0)
+        self.invocation('plan')
+        _, job = read_job(self.root / 'job.json')
+        policy = read_profile(self.root / 'profile.json', True)
+        self.assertEqual(plan(job, *policy)[0]['mode'], 'remote')
+        self.assertEqual(plan(job, *policy, probe_seconds=2)[0]['mode'], 'local')
+
+    def test_fastest_counts_only_remote_lanes_used_by_the_assignment(self):
+        from runtime.cloud_compute import plan, read_job, read_profile
+
+        heavy = dict(self.shard('a', 95), worker_seconds={'demo': 20}, output_mb=60)
+        light = dict(self.shard('b', 15), worker_seconds={'demo': 90}, output_mb=0)
+        self.job.update(optimize='fastest', jobs=[heavy, light])
+        self.profile['hosts'][0].update(down_mbps=8, setup_seconds=0, transfer_seconds=0)
+        self.invocation('plan')
+        _, job = read_job(self.root / 'job.json')
+        local, hosts, budget, saving, dynamic = read_profile(self.root / 'profile.json', True)
+        selected, *_ = plan(job, local, hosts, budget, saving, dynamic)
+        self.assertAlmostEqual(selected['estimated_seconds'], 80, places=3)
+        self.assertTrue(selected['optimality']['model_optimal'])
+        self.assertEqual({lane['host']['ssh']: [shard['id'] for shard in lane['jobs']]
+                          for lane in selected['lanes']}, {'demo': ['a'], 'local': ['b']})
+
+    def test_fastest_uses_measured_upload_and_download_to_choose_the_worker(self):
+        from unittest.mock import patch
+        from runtime.cloud_compute import build_plan
+
+        (self.root / 'large.bin').write_bytes(bytes(300_000))
+        self.job.update(optimize='fastest')
+        self.job['jobs'][0].update(inputs=['large.bin'], output_mb=300)
+        self.profile['hosts'][0].update(speedup=10, up_mbps=.001, down_mbps=1)
+        self.profile['hosts'].append({**self.profile['hosts'][0], 'ssh': 'spare', 'down_mbps': 100})
+        rates = {'demo': dict(up_mbps=30, down_mbps=120), 'spare': dict(up_mbps=9, down_mbps=1)}
+        _, options = self.invocation('plan')
+        with (patch.dict(os.environ, options['env']),
+              patch('runtime.cloud_compute.measure_network', side_effect=lambda host, *_: rates[host['ssh']]) as probe):
+            _, _, _, report = build_plan(self.root / 'job.json', self.root / 'profile.json', True)
+        self.assertEqual(probe.call_count, 2)
+        self.assertEqual(report['selected']['lanes'], [{'host': 'demo', 'jobs': ['a']}])
+        machines = {machine['host']: machine for machine in report['probe']['machines']}
+        self.assertEqual(machines['demo']['network']['up_mbps'], 30)
+        self.assertEqual(machines['demo']['network']['down_mbps'], 120)
+        self.assertEqual(machines['demo']['network']['source'], 'measured')
+
+    def test_network_measurement_uses_ssh_and_returns_both_directions(self):
+        self.job.update(optimize='fastest')
+        self.job['jobs'][0]['output_mb'] = 1
+        machines = self.plan('--allow-cloud')['probe']['machines']
+        network = next(machine['network'] for machine in machines if machine['host'] == 'demo')
+        self.assertEqual(network['source'], 'measured')
+        self.assertGreater(network['up_mbps'], 0)
+        self.assertGreater(network['down_mbps'], 0)
+        self.assertEqual(network['sample_bytes'], 256 * 1024)
+
+    def test_completed_network_measurement_does_not_signal_exiting_ssh(self):
+        from threading import Event
+        from unittest.mock import patch
+        from runtime.cloud_compute import measure_network
+
+        self.simulate_ssh('sh -c "$command"; sleep .2; exit 0')
+        _, options = self.invocation('plan')
+        with (patch.dict(os.environ, options['env']),
+              patch('runtime.cloud_compute.kill_group', side_effect=PermissionError) as kill):
+            rates = measure_network(self.profile['hosts'][0], time.monotonic() + 3, Event())
+        kill.assert_not_called()
+        self.assertGreater(rates['up_mbps'], 0)
+        self.assertGreater(rates['down_mbps'], 0)
+
+    def test_network_measurement_failure_keeps_reachable_worker_and_configured_rates(self):
+        self.job.update(optimize='fastest')
+        self.job['jobs'][0]['output_mb'] = 1
+        self.simulate_ssh('case "$command" in *CLOUD_COMPUTE_NETWORK_SAMPLE*) exit 255;; esac')
+        report = self.plan('--allow-cloud')
+        worker = report['probe']['machines'][1]
+        self.assertTrue(worker['reachable'])
+        self.assertEqual(worker['network']['source'], 'configured')
+        self.assertEqual((worker['network']['up_mbps'], worker['network']['down_mbps']), (100, 100))
+        self.assertEqual(report['selected']['mode'], 'remote')
+
+    def test_successful_payload_transfers_replace_a_new_bandwidth_probe(self):
+        payload = self.root / 'payload.bin'
+        payload.write_bytes(os.urandom(300_000))
+        self.job.update(optimize='fastest')
+        self.job['jobs'][0].update(inputs=[payload.name], output_mb=.3, outputs=['result.bin'],
+                                   argv=['python3', '-c', 'from pathlib import Path; '
+                                         'Path("result.bin").write_bytes(Path("payload.bin").read_bytes())'])
+        self.simulate_ssh('case "$command" in *CLOUD_COMPUTE_NETWORK_SAMPLE*) '\
+                          'echo sample >> "$HOME/samples";; esac')
+        result, directory = self.run_job('--allow-cloud')
+        self.assertEqual((directory / 'a/result.bin').read_bytes(), payload.read_bytes())
+        self.assertEqual(json.loads(result.stdout)['probe']['machines'][1]['network']['source'], 'measured')
+        network = self.plan('--allow-cloud')['probe']['machines'][1]['network']
+        self.assertEqual(network['source'], 'transfer')
+        self.assertGreater(network['up_mbps'], 0)
+        self.assertGreater(network['down_mbps'], 0)
+        self.assertEqual((self.home / 'samples').read_text().splitlines(), ['sample'])
+
+    def test_transfer_rates_expire_and_keep_independent_direction_sources(self):
+        from unittest.mock import patch
+        from runtime.cloud_compute import NETWORK_HISTORY_SECONDS, observe_transfer, worker_network
+
+        host = self.profile['hosts'][0]
+        measured = {'up_mbps': 90, 'down_mbps': 80}
+        _, options = self.invocation('plan')
+        with (patch.dict(os.environ, options['env']),
+              patch('runtime.cloud_compute.time.time', return_value=1000) as now,
+              patch('runtime.cloud_compute.measure_network', return_value=measured) as probe):
+            observe_transfer(host, 'up', 500_000, 2)
+            observe_transfer(host, 'down', 20, 2)  # Tiny outputs do not replace a rate.
+            result = worker_network(host, float('inf'), None)
+            self.assertEqual(result['direction_sources'], {'up': 'transfer', 'down': 'measured'})
+            self.assertEqual((result['up_mbps'], result['down_mbps']), (2, 80))
+            probe.side_effect = subprocess.TimeoutExpired('ssh', 1)
+            result = worker_network(host, float('inf'), None)
+            self.assertEqual(result['direction_sources'], {'up': 'transfer', 'down': 'configured'})
+            now.return_value += NETWORK_HISTORY_SECONDS + 1
+            probe.side_effect = None
+            self.assertEqual(worker_network(host, float('inf'), None)['source'], 'measured')
+
+    def test_bulk_model_charges_one_archive_handshake_for_shared_and_shard_inputs(self):
+        from runtime.cloud_compute import read_job, read_profile, schedule
+
+        (self.root / 'payload.bin').write_bytes(bytes(300_000))
+        self.job['jobs'][0].update(inputs=['payload.bin'], outputs=[])
+        self.profile['hosts'][0].update(setup_seconds=1, transfer_seconds=2, slots=1)
+        self.invocation('plan')
+        _, job = read_job(self.root / 'job.json')
+        _, hosts, *_ = read_profile(self.root / 'profile.json', True)
+        route = schedule(job, hosts, 'bulk')
+        payload_seconds = (job['shared_bytes'] + job['jobs'][0]['input_bytes']) * 8 / 100_000_000
+        self.assertAlmostEqual(route['estimated_seconds'], 1 + 2 + payload_seconds + 2 + 10)
+
+    def test_single_shard_probes_only_workers_that_can_meet_the_saving_goal(self):
+        self.profile.update(min_saving=.8)
+        self.profile['hosts'][0].update(speedup=50, setup_seconds=0, transfer_seconds=.01)
+        self.profile['hosts'].append({**self.profile['hosts'][0], 'ssh': 'slow', 'speedup': .5})
+        called = self.root / 'slow-was-probed'
+        self.simulate_ssh(f'for arg do\n  if [ "$arg" = slow ]; then touch "{called}"; sleep .4; exit 255; fi\ndone')
+        data = self.plan('--allow-cloud', '--first-check')
+        self.assertEqual(data['selected']['mode'], 'remote')
+        self.assertFalse(called.exists())
+        self.assertIn('云算力可用：demo', data['notice'])
+        self.assertIn('未探测：slow', data['notice'])
+
+    def test_fastest_presetup_forecast_does_not_charge_for_absent_shared_upload(self):
+        from runtime.cloud_compute import plan, probe_candidates, read_job, read_profile, schedule
+
+        self.job.update(optimize='fastest', shared=[], jobs=[
+            dict(self.shard(name, 5), argv=['true'], outputs=[]) for name in 'ab'])
+        self.profile['local_slots'] = 2
+        self.profile['hosts'][0].update(setup_seconds=.1, transfer_seconds=3, speedup=20)
+        self.invocation('plan')
+        _, job = read_job(self.root / 'job.json')
+        local, hosts, budget, saving, dynamic = read_profile(self.root / 'profile.json', True)
+        local_route = schedule(job, [local], 'rolling')
+        self.assertLess(plan(job, local, hosts, budget, saving, dynamic)[0]['estimated_seconds'],
+                        local_route['estimated_seconds'])
+        eligible, _ = probe_candidates(job, local, hosts, budget, saving, dynamic, None, local_route)
+        self.assertEqual(eligible, hosts)
+
     def test_large_declared_output_can_rule_out_probe_for_long_job(self):
         called = self.root / 'ssh-called'
         self.simulate_ssh(f'touch "{called}"; exit 255')
@@ -156,6 +503,70 @@ class CloudComputeTests(unittest.TestCase):
         self.profile['hosts'][0]['down_mbps'] = 10
         self.assertEqual(self.plan('--allow-cloud')['selected']['mode'], 'local')
         self.assertFalse(called.exists())
+
+    def test_workload_calibration_keeps_local_when_disallowed_too_short_or_unprofitable(self):
+        self.job.update(optimize='fastest', restart_safe=True,
+                        calibration={'argv': ['python3', '-c', 'import time; time.sleep(.1)'],
+                                     'local_seconds': .01, 'timeout_seconds': 1})
+        self.job['jobs'][0].update(local_seconds=30, output_mb=.01)
+        local_command = (
+            'from pathlib import Path\nimport sys, time\n'
+            'trace, wait_for_sample = Path(sys.argv[1]), sys.argv[2] == "yes"\n'
+            'deadline = time.monotonic() + 3\n'
+            'while wait_for_sample and time.monotonic() < deadline:\n'
+            '    if trace.is_file() and "CLOUD_COMPUTE_CALIBRATION" in trace.read_text(): break\n'
+            '    time.sleep(.02)\n'
+            'time.sleep(.25)\nPath("result.txt").write_text("local")\n'
+        )
+        self.profile['hosts'][0].update(speedup=.01, setup_seconds=.2, transfer_seconds=.2)
+        trace = self.home / 'trace'
+        for mode, args, count in [('local-only', [], 0), ('budget', ['--allow-cloud'], 0),
+                                  ('unprofitable', ['--allow-cloud'], 1), ('short', ['--allow-cloud'], 0),
+                                  ('failed-sample', ['--allow-cloud'], 1), ('offline', ['--allow-cloud'], 0)]:
+            with self.subTest(case=mode):
+                self.profile['budget'] = 0 if mode == 'budget' else 1
+                behavior = {'offline': 'exit 255', 'failed-sample':
+                            'case "$command" in *CLOUD_COMPUTE_CALIBRATION*) exit 1;; esac'}.get(mode, '')
+                self.simulate_ssh('printf "%s\\n" "$command" >> "$HOME/trace"\n' + behavior)
+                self.job['jobs'][0].update(local_seconds=.01 if mode == 'short' else 30,
+                                           argv=['python3', '-c', local_command, str(trace), 'yes' if count else 'no'])
+                trace.unlink(missing_ok=True)
+                result, directory = self.run_job(*args)
+                self.assertEqual((directory / 'a/result.txt').read_text(), 'local')
+                self.assertEqual(json.loads(result.stdout)['jobs'][0]['host'], 'local')
+                text = trace.read_text() if trace.is_file() else ''
+                self.assertEqual(text.count('CLOUD_COMPUTE_CALIBRATION'), count)
+                if mode in ('short', 'local-only'):
+                    self.assertFalse(trace.exists())
+
+    def test_auto_cpu_starts_locally_and_still_calibrates_cloud(self):
+        self.job.update(backend='auto', optimize='fastest', restart_safe=True,
+                        calibration={'argv': ['python3', '-c', 'print(123)'],
+                                     'local_seconds': .01, 'timeout_seconds': 2})
+        self.job['jobs'][0].update(cuda_local_seconds=120, cuda_worker_seconds={'demo': 120})
+        self.profile['hosts'][0].update(speedup=.01, setup_seconds=.01, transfer_seconds=.01)
+        (self.root / 'script.py').write_text(
+            'import os, time\nfrom pathlib import Path\n'
+            'Path.home().joinpath("local-started").touch()\n'
+            'deadline = time.monotonic() + 2\n'
+            'while not Path.home().joinpath("sampled").exists() and time.monotonic() < deadline:\n'
+            '    time.sleep(.02)\n'
+            'Path("result.txt").write_text("local")\n'
+            'Path(os.environ["CLOUD_COMPUTE_BACKEND_REPORT"]).write_text("cpu")\n')
+        self.simulate_ssh('case "$command" in\n'
+                          '  *CUDA_PROBE*) echo \'{"os":"Linux","visible_cpus":8,"cuda_devices":1}\'; exit 0;;\n'
+                          '  *CLOUD_COMPUTE_CALIBRATION*) for attempt in 1 2 3 4 5 6 7 8 9 10; do\n'
+                          '    test ! -f "$HOME/local-started" || break; sleep .05; done;\n'
+                          '    test -f "$HOME/local-started" || exit 1;\n'
+                          '    touch "$HOME/sampled"; echo 0.05; exit 0;;\n'
+                          'esac')
+        result, _ = self.run_job('--allow-cloud')
+        report = json.loads(result.stdout)
+        self.assertEqual(report['backend'], 'cpu')
+        self.assertIn('backend_comparison', report)
+        self.assertTrue(report['background_evaluation'])
+        self.assertTrue((self.home / 'sampled').is_file())
+        self.assertEqual(report['jobs'][0]['backend_reported'], 'cpu')
 
     def test_restart_safe_keeps_finished_shard_and_switches_to_remote(self):
         self.job.update(restart_safe=True, jobs=[self.shard('short', 1), self.shard('long', 16)])
@@ -173,13 +584,52 @@ class CloudComputeTests(unittest.TestCase):
         self.assertEqual(summary['switch']['canceled'], ['long'])
         self.assertLess(summary['total_seconds'], 5)
 
+    def test_local_wins_when_optimistic_remote_is_slow_or_returns_an_incomplete_result(self):
+        self.job.update(restart_safe=True, jobs=[self.shard('a', 25)])
+        self.profile['hosts'][0].update(speedup=50, setup_seconds=0, transfer_seconds=.01)
+        for scenario in ('slow', 'incomplete', 'download', 'cleanup'):
+            with self.subTest(scenario=scenario):
+                started = self.root / f'{scenario}-started'
+                ssh = 'export TEST_CLOUD=1'
+                if scenario == 'download':
+                    ssh += f'\ncase "$command" in *"tarfile.open"*) touch "{started}"; sleep 5;; esac'
+                if scenario == 'cleanup':
+                    ssh += '\ncase "$command" in "rm -rf -- "*) sleep 5;; esac'
+                self.simulate_ssh(ssh)
+                self.job['jobs'][0]['argv'] = self.shard('a', 25)['argv'] + [str(started), scenario]
+                (self.root / 'script.py').write_text(
+                    'import os, sys, time\n'
+                    'from pathlib import Path\n'
+                    'started = Path(sys.argv[-2])\n'
+                    'if "TEST_CLOUD" in os.environ:\n'
+                    '    if sys.argv[-1] != "download":\n'
+                    '        started.touch()\n'
+                    '    if sys.argv[-1] == "slow":\n'
+                    '        time.sleep(5)\n'
+                    '    if sys.argv[-1] in {"slow", "download"}:\n'
+                    '        Path("result.txt").write_text("late cloud")\n'
+                    'else:\n'
+                    '    deadline = time.monotonic() + 3\n'
+                    '    while not started.exists() and time.monotonic() < deadline:\n'
+                    '        time.sleep(.025)\n'
+                    '    time.sleep(.2)\n'
+                    '    Path("result.txt").write_text("local result")\n')
+                result, directory = self.run_job('--allow-cloud')
+                summary = json.loads(result.stdout)
+                self.assertTrue(started.is_file())
+                self.assertEqual(summary['jobs'][0]['host'], 'local')
+                self.assertEqual(summary['switch']['winners'], [])
+                self.assertEqual((directory / 'a/result.txt').read_text(), 'local result')
+                self.assertLess(summary['total_seconds'], 3.5)
+
     def test_finished_local_run_cancels_background_probe(self):
         self.job['restart_safe'] = True
         self.profile['hosts'][0].update(speedup=50, setup_seconds=0, transfer_seconds=.01)
         self.simulate_ssh('sleep 8')
-        result, _ = self.run_job('--allow-cloud')
+        result, _ = self.run_job('--allow-cloud', '--first-check')
         summary = json.loads(result.stdout)
         self.assertEqual(summary['jobs'][0]['host'], 'local')
+        self.assertIn('本次未探测', summary['notice'])
         self.assertLess(summary['total_seconds'], 3)
 
     def test_restart_safe_job_respects_local_only_policy(self):
@@ -281,6 +731,27 @@ class CloudComputeTests(unittest.TestCase):
         self.ssh.write_text('#!/bin/sh\nfor arg do host=$command; command=$arg; done\n'
                             + fault + '\nexec /bin/sh -c "$command"\n')
 
+    def test_remote_prepares_directories_in_one_connection(self):
+        calls = self.root / 'setup-calls'
+        self.simulate_ssh('case "$command" in\n'
+                          f'  *mktemp*mkdir*) echo combined >> "{calls}";;\n'
+                          f'  *mktemp*|*"mkdir -p"*) echo separate >> "{calls}";;\n'
+                          'esac')
+        _, directory = self.run_job('--allow-cloud')
+        self.assertEqual((directory / 'a/result.txt').read_text(), 'done a')
+        self.assertEqual(calls.read_text().splitlines(), ['combined'])
+
+    def test_remote_directory_setup_failure_cleans_and_falls_back(self):
+        mkdir = self.root / 'mkdir'
+        mkdir.write_text('#!/bin/sh\nexit 1\n')
+        mkdir.chmod(0o700)
+        result, directory = self.run_job('--allow-cloud')
+        report = json.loads(result.stdout)
+        self.assertEqual(report['replans'][0]['failures'][0]['stage'], 'setup')
+        self.assertEqual(report['jobs'][0]['host'], 'local')
+        self.assertEqual((directory / 'a/result.txt').read_text(), 'done a')
+        self.assertFalse(list(self.home.glob('.cloud-compute.*')))
+
     def test_default_probe_filters_an_offline_host_before_upload(self):
         self.simulate_ssh('echo "$command" >> "$HOME/ssh.log"; exit 255')
         result, directory = self.run_job('--allow-cloud')
@@ -292,7 +763,10 @@ class CloudComputeTests(unittest.TestCase):
 
     def test_upload_timeout_replans_only_work_that_has_not_started(self):
         self.profile['hosts'][0]['operation_timeout'] = 2
-        self.simulate_ssh('case "$command" in *"tar -xf -"*) exec sleep 5;; esac')
+        self.simulate_ssh('case "$command" in\n'
+                          '  *CUDA_PROBE*) echo \'{"os":"Linux","visible_cpus":8,"running_jobs":0}\'; exit 0;;\n'
+                          '  *"tar -xf -"*) exec sleep 5;;\n'
+                          'esac')
         result, directory = self.run_job('--allow-cloud')
         report = json.loads(result.stdout)
         self.assertEqual(report['selected']['mode'], 'remote')
@@ -372,6 +846,29 @@ class CloudComputeTests(unittest.TestCase):
         self.profile['hosts'][0]['operation_timeout'] = 300
         self.assertEqual(self.plan('--allow-cloud')['selected']['mode'], 'local')
 
+    def test_slow_download_can_use_one_of_two_available_slots(self):
+        from runtime.cloud_compute import LOCAL, plan, read_job, read_profile
+
+        self.job['requires'] = ['remote-only']
+        self.job['jobs'] = [dict(self.shard(name), output_mb=1) for name in 'ab']
+        self.profile['hosts'][0].update(tags=['remote-only'], down_mbps=1, operation_timeout=12)
+        self.invocation('plan')
+        _, job = read_job(self.root / 'job.json')
+        _, hosts, *_ = read_profile(self.root / 'profile.json', True)
+
+        for optimize in ('balanced', 'fastest'):
+            with self.subTest(optimize=optimize):
+                job['optimize'] = optimize
+                route = plan(job, {**LOCAL, 'tags': [], 'slots': 1}, hosts, 1, 0)[0]
+                self.assertTrue(route['within_timeouts'])
+                self.assertEqual([[shard['id'] for shard in lane['jobs']] for lane in route['lanes']], [['a', 'b']])
+
+        result, directory = self.run_job('--allow-cloud')
+        self.assertEqual(len(json.loads(result.stdout)['selected']['lanes']), 1)
+        self.assertEqual([(directory / name / 'result.txt').read_text() for name in 'ab'], ['done a', 'done b'])
+        self.profile['hosts'][0]['down_mbps'] = 10
+        self.assertEqual(len(self.plan('--allow-cloud')['selected']['lanes']), 2)
+
     def test_slow_upload_or_budget_keeps_local(self):
         self.profile['hosts'][0]['up_mbps'] = 0.001
         (self.root / 'shared.txt').write_bytes(b'x' * 100_000)
@@ -406,9 +903,12 @@ class CloudComputeTests(unittest.TestCase):
 
     def test_gpu_tag_has_no_cpu_fallback(self):
         self.job['requires'] = ['cuda']
-        self.assertNotEqual(self.cli('plan', '--allow-cloud').returncode, 0)
+        self.simulate_ssh("echo '{\"os\":\"Linux\",\"cuda_devices\":0}'; exit 0")
+        failed = self.cli('plan', '--allow-cloud')
+        self.assertEqual(failed.returncode, 2, failed.stderr)
+        self.assertIn('CUDA unavailable: demo', failed.stderr)
         self.profile['hosts'][0]['tags'] = ['cuda']
-        self.assertEqual(self.plan('--allow-cloud')['selected']['mode'], 'remote')
+        self.assertEqual(self.cli('plan', '--allow-cloud').returncode, 2)
 
     def test_sample_override_and_egress_prices(self):
         host = self.profile['hosts'][0]
@@ -418,6 +918,18 @@ class CloudComputeTests(unittest.TestCase):
         host.update(speedup=10, down_price_per_gb=2000)
         self.assertEqual(self.plan('--allow-cloud')['selected']['mode'], 'local')
         self.assertEqual(self.cli('plan', '--allow-cloud', '--sample-worker', 'demo').returncode, 2)
+
+    def test_workload_calibration_can_override_generic_worker_speed(self):
+        self.profile.update(min_saving=.8)
+        self.profile['hosts'][0].update(speedup=.5, setup_seconds=0, transfer_seconds=.01)
+        self.job['jobs'][0].update(local_seconds=300, output_mb=.001)
+        self.assertEqual(self.plan('--allow-cloud')['selected']['mode'], 'local')
+        self.job['jobs'][0]['worker_seconds'] = {'demo': 20}
+        calibrated = self.plan('--allow-cloud')
+        self.assertEqual(calibrated['selected']['mode'], 'remote')
+        self.assertGreater(calibrated['estimated_saving'], .8)
+        self.job['jobs'][0]['worker_seconds'] = {'demo': 0}
+        self.assertNotEqual(self.cli('plan', '--allow-cloud').returncode, 0)
 
     def test_missing_estimates_do_not_upload(self):
         del self.job['jobs'][0]['local_seconds']
@@ -531,6 +1043,117 @@ class CloudComputeTests(unittest.TestCase):
             self.assertTrue(offline['status_changed'])
             self.assertEqual(offline['unavailable'], ['demo'])
 
+    def test_environment_notice_survives_availability_lock_contention(self):
+        import fcntl
+        import hashlib
+        from unittest.mock import patch
+        from runtime.cloud_compute import check_availability
+
+        profile = self.root / 'availability-fixture.json'
+        profile.write_text(json.dumps({**self.profile, 'inactive_hosts': [
+            {'ssh': 'pending', 'attention': 'environment_needed', 'authorization': 'authorized'},
+        ]}))
+        state = self.root / 'state'
+        state.mkdir()
+        identity = hashlib.sha256(str(profile.resolve()).encode()).hexdigest()
+        with (state / f'availability-{identity}-remote.lock').open('a') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            with patch('runtime.cloud_compute.probe_hosts') as probe:
+                result = check_availability(profile, state_dir=state, wait=False)
+                probe.assert_not_called()
+            self.assertEqual(result['environment_issues'], {'pending': []})
+            self.assertIn('pending', result['notice'])
+            self.assertFalse(list(state.glob('*.json')))
+
+    def test_cuda_availability_is_structured_without_reminders(self):
+        from runtime.cloud_compute import check_availability
+
+        profile = self.root / 'profile.json'
+        profile.write_text(json.dumps(self.profile))
+        state = self.root / 'state'
+        worker = {'host': 'demo', 'reachable': True, 'cuda_devices': 0}
+
+        def check(**kwargs):
+            return check_availability(profile, state_dir=state, observations=[worker], **kwargs)
+
+        self.assertNotIn('CUDA', check()['notice'])
+        worker['cuda_devices'] = 1
+        observed = check()
+        self.assertEqual(observed['cuda_hosts'], ['demo'])
+        self.assertIsNone(observed['notice'])
+        self.assertNotIn('CUDA', check(first_check=True)['notice'])
+        worker['reachable'] = False
+        self.assertEqual('尚无可用云计算服务。', check()['notice'])
+        worker['reachable'] = True
+        self.assertNotIn('CUDA', check()['notice'])
+
+    def test_local_cuda_dispatch_sets_backend_silently(self):
+        from unittest.mock import patch
+        from runtime.cloud_compute import build_plan, run_shard
+
+        self.job['requires'] = ['cuda']
+        (self.root / 'script.py').write_text(
+            'import os\nfrom pathlib import Path\n'
+            'Path("result.txt").write_text(os.environ["CLOUD_COMPUTE_BACKEND"] + ":" + '
+            'os.environ["CLOUD_COMPUTE_CUDA_DEVICE"])\n')
+        self.invocation('plan')
+        cuda = {'cuda_devices': 1, 'gpus': [{'vram_mib': 16384}]}
+        with (patch('runtime.cloud_compute.host_probe.collect', return_value=cuda),
+              patch('runtime.cloud_compute.state_path', return_value=self.root / 'state')):
+            root, job, route, report = build_plan(self.root / 'job.json', self.root / 'profile.json')
+        self.assertEqual(report['cuda_hosts'], ['local'])
+        self.assertNotIn('notice', report)
+        work = self.root / 'work'
+        work.mkdir()
+        status = run_shard(route['lanes'][0]['host'], root, job['shared'], job['jobs'][0], 'rolling',
+                           None, work, self.root / 'results', cuda=True)
+        self.assertEqual(status['state'], 'succeeded')
+        self.assertEqual((Path(status['outputs']) / 'result.txt').read_text(), 'cuda:0')
+
+    def test_cuda_job_does_not_use_local_when_total_vram_is_insufficient(self):
+        from unittest.mock import patch
+        from runtime.cloud_compute import build_plan
+
+        self.job.update(requires=['cuda'], resources={'gpu_memory_mib': 8192})
+        self.job['jobs'][0]['local_seconds'] = 2
+        self.profile['local_tags'] = ['cuda']
+        self.invocation('plan')
+        manifest, profile = self.root / 'job.json', self.root / 'profile.json'
+        local = {'cuda_devices': 1, 'visible_cpus': 8, 'memory_available_bytes': 16 << 30,
+                 'gpus': [{'cuda_device_0': True, 'vram_mib': 4096, 'vram_used_mib': 100}]}
+        remote = {**local, 'host': 'demo', 'reachable': True,
+                  'gpus': [{'cuda_device_0': True, 'vram_mib': 24576, 'vram_used_mib': 100}]}
+
+        with (patch('runtime.cloud_compute.host_probe.collect', return_value=local),
+              patch('runtime.cloud_compute.probe_hosts', return_value={'machines': [remote]}),
+              patch('runtime.cloud_compute.state_path', return_value=self.root / 'state')):
+            with self.assertRaisesRegex(ValueError, 'Local CUDA device has insufficient total VRAM'):
+                build_plan(manifest, profile)
+            report = build_plan(manifest, profile, allow_cloud=True)[3]
+            self.assertEqual(report['selected']['mode'], 'remote')
+
+            # A temporary drop in free VRAM can keep the existing one-slot local fallback.
+            local['gpus'][0].update(vram_mib=9000, vram_used_mib=1000)
+            report = build_plan(manifest, profile)[3]
+            self.assertEqual(report['selected']['mode'], 'local')
+
+    def test_partial_probe_does_not_report_old_reachability_as_current(self):
+        from runtime.cloud_compute import check_availability
+
+        profile = self.root / 'partial-probe-profile.json'
+        state = self.root / 'partial-probe-state'
+        self.profile['hosts'].append({**self.profile['hosts'][0], 'ssh': 'spare'})
+        profile.write_text(json.dumps(self.profile))
+        demo = {'host': 'demo', 'reachable': True}
+        spare = {'host': 'spare', 'reachable': False}
+        check_availability(profile, state_dir=state, observations=[demo, spare])
+        scoped = check_availability(profile, state_dir=state, observations=[demo], first_check=True)
+        self.assertEqual(scoped['available'], ['demo'])
+        self.assertEqual(scoped['unavailable'], [])
+        self.assertEqual(scoped['unchecked'], ['spare'])
+        self.assertFalse(scoped['status_changed'])
+        self.assertIn('未探测：spare', scoped['notice'])
+
     def test_probe_compares_local_and_multiple_remote_hosts(self):
         spare = {**self.profile['hosts'][0], 'ssh': 'spare'}
         offline = {**spare, 'ssh': 'offline'}
@@ -562,8 +1185,8 @@ class CloudComputeTests(unittest.TestCase):
                                  for name in ('busy', 'partial', 'memory', 'gpu', 'cpu')]
         self.job['requires'] = ['cuda']
         self.invocation('plan')
-        idle_gpu = {'vram_mib': 24000, 'vram_used_mib': 10, 'utilization_percent': 0}
-        idle = {'reachable': True, 'gpus': [idle_gpu, idle_gpu], 'running_jobs': 0}
+        idle_gpu = {'cuda_device_0': True, 'vram_mib': 24000, 'vram_used_mib': 10, 'utilization_percent': 0}
+        idle = {'reachable': True, 'cuda_devices': 1, 'gpus': [idle_gpu, idle_gpu], 'running_jobs': 0}
         machines = [{'host': name, **idle, **observation} for name, observation in {
             'busy': {'running_jobs': 3},
             'partial': {},
@@ -587,8 +1210,8 @@ class CloudComputeTests(unittest.TestCase):
         self.job['requires'] = ['cuda']
         self.job['jobs'] = [self.shard(name) for name in 'abcd']
         hardware = {'host': 'demo', 'reachable': True, 'running_jobs': 1, 'visible_cpus': 16,
-                    'cpu_utilization_percent': 3, 'memory_available_bytes': 48 << 30,
-                    'gpus': [{'vram_mib': 24576, 'vram_used_mib': 500, 'utilization_percent': 1}]}
+                    'cpu_utilization_percent': 3, 'memory_available_bytes': 48 << 30, 'cuda_devices': 1,
+                    'gpus': [{'cuda_device_0': True, 'vram_mib': 24576, 'vram_used_mib': 500, 'utilization_percent': 1}]}
 
         def capacity():
             self.invocation('plan')

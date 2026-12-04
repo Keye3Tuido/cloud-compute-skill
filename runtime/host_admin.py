@@ -253,6 +253,7 @@ def enroll(profile, name, estimates):
         if previous is not None:
             host = {**previous, **host, 'authorization': 'authorized', 'configured': True}
             host.pop('attention', None)
+            host.pop('environment_missing', None)
             host.pop('registration_attempt', None)
             read_profile(None, True, profile={'hosts': [dict(host)]})
             inactive.remove(previous)

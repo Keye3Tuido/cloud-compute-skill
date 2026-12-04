@@ -68,13 +68,17 @@ def plist_for(args):
         command.append('--allow-cloud')
     elif args.allow_probe:
         command.append('--allow-probe')
-    return plistlib.dumps({
+    config = {
         'Label': LABEL, 'ProgramArguments': command, 'RunAtLoad': True, 'KeepAlive': True,
         'ThrottleInterval': 10, 'ExitTimeOut': 35,
         'WorkingDirectory': str(workspace),
         'EnvironmentVariables': {'PATH': '/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin'},
         'StandardErrorPath': str(DEFAULT_SOCKET.parent / 'service.log'),
-    })
+    }
+    if args.allow_submit:
+        # User-requested compute subprocesses must not inherit daemon CPU/I/O limits.
+        config['ProcessType'] = 'Interactive'
+    return plistlib.dumps(config)
 
 
 def server_entry():
@@ -114,9 +118,15 @@ def migrate_shared_entry():
     config = plistlib.loads(PLIST.read_bytes())
     arguments = config['ProgramArguments']
     old = Path(arguments[1])
-    if old != shared and old.name == shared.name and (
-            old.resolve() == shared.resolve() or old.is_relative_to(RELEASES)):
-        arguments[1] = str(shared)
+    if old.name != shared.name or not (old == shared or old.resolve() == shared.resolve() or
+                                      old.is_relative_to(RELEASES)):
+        return
+    changed = old != shared
+    arguments[1] = str(shared)
+    if '--read-only' not in arguments and 'ProcessType' not in config:
+        config['ProcessType'] = 'Interactive'
+        changed = True
+    if changed:
         write_plist(plistlib.dumps(config))
 
 
