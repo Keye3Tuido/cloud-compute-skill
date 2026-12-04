@@ -1367,6 +1367,239 @@ class CloudComputeTests(unittest.TestCase):
         self.assertIn('diagnosis', issue)
         self.assertIn('suggested_action', issue)
 
+    def test_rolling_dispatch_uses_measured_host_speed(self):
+        from runtime.cloud_compute import RollingDispatch, read_job, read_profile
+
+        self.job['jobs'] = [self.shard(name, 10) for name in 'abcdef']
+        self.profile['hosts'][0].update(speedup=1, setup_seconds=0, transfer_seconds=0)
+        self.invocation('plan')
+        _, job = read_job(self.root / 'job.json')
+        local, (remote,), *_ = read_profile(self.root / 'profile.json', True)
+        local = {**local, 'slots': 1}
+        lanes = [{'host': local, 'jobs': job['jobs'][:3]}, {'host': remote, 'jobs': job['jobs'][3:]}]
+        dispatch = RollingDispatch(job, lanes, budget=None, estimated_cost=0)
+        first = dispatch.claim(1)
+        # The remote host proves 10x faster than registered; it should then take the local tail.
+        dispatch.observe(1, first, {'state': 'succeeded', 'command_seconds': 1})
+        self.assertAlmostEqual(dispatch.measured['demo'], .1)
+        claimed = [dispatch.claim(1)['id'] for _ in range(3)]
+        self.assertIn('c', claimed)
+
+    def test_unmeasured_cuda_starts_local_and_measures_in_parallel(self):
+        from unittest.mock import patch
+        from runtime.cloud_compute import build_plan
+
+        self.job.update(backend='auto', optimize='fastest', restart_safe=True,
+                        jobs=[self.shard(name, 20) for name in 'abcd'])
+        self.profile['hosts'][0].update(speedup=1, setup_seconds=.1, transfer_seconds=.1, tags=['cuda'])
+        self.invocation('plan')
+        gpu = {'cuda_device_0': True, 'vram_mib': 24000, 'vram_used_mib': 0, 'utilization_percent': 0}
+        machine = {'host': 'demo', 'reachable': True, 'os': 'Linux', 'visible_cpus': 16, 'running_jobs': 0,
+                   'cpu_utilization_percent': 1, 'memory_available_bytes': 32 << 30, 'cuda_devices': 1, 'gpus': [gpu]}
+        planning = {}
+        with patch('runtime.cloud_compute.probe_hosts', return_value={'machines': [machine]}):
+            _, _, selected, report = build_plan(self.root / 'job.json', self.root / 'profile.json', True,
+                                                start_local=True, planning=planning)
+        self.assertEqual(selected['mode'], 'local')  # Local starts at once.
+        self.assertTrue(report['background_evaluation'])
+        self.assertEqual(planning['cuda_measure']['hosts'], ('demo',))
+        self.assertIn('demo', planning['trial_aliases'])
+
+    def test_measured_gpu_takes_over_pending_local_work(self):
+        # Local shards really take 6 s each; the GPU finishes one in well under a second.
+        self.job.update(backend='auto', optimize='fastest', restart_safe=True,
+                        jobs=[self.shard(name, 6) for name in 'abcd'])
+        self.profile['local_slots'] = 1
+        self.profile['hosts'][0].update(speedup=1, setup_seconds=.1, transfer_seconds=.01, tags=['cuda'],
+                                        slots=4)
+        report = json.dumps({'os': 'Linux', 'arch': 'x86_64', 'visible_cpus': 8, 'running_jobs': 0,
+                             'memory_available_bytes': 8 << 30, 'cuda_devices': 1,
+                             'gpus': [{'cuda_device_0': True, 'vram_mib': 24000, 'vram_used_mib': 0,
+                                       'utilization_percent': 0}]})
+        (self.root / 'probe.json').write_text(report)
+        # Answer hardware probes with an idle GPU; a capacity recheck answers, then runs its setup part.
+        self.simulate_ssh('case "$command" in\n'
+                          '  *"capacity-only"*"mktemp"*) cat "%s"; echo; command="workspace=${command##*&& workspace=}";;\n'
+                          '  *"def local_capacity"*) cat "%s"; exit 0;;\n'
+                          'esac\n'
+                          'export TEST_CLOUD=1' % (self.root / 'probe.json', self.root / 'probe.json'))
+        with (self.root / 'script.py').open('a') as script:
+            script.write('import os, time\n'
+                         'if os.environ.get("CLOUD_COMPUTE_BACKEND") == "cuda":\n'
+                         '    assert "TEST_CLOUD" in os.environ\n'
+                         'else:\n'
+                         '    time.sleep(6)\n'
+                         'if os.environ.get("CLOUD_COMPUTE_BACKEND_REPORT"):\n'
+                         '    Path(os.environ["CLOUD_COMPUTE_BACKEND_REPORT"]).write_text(os.environ["CLOUD_COMPUTE_BACKEND"])\n')
+        self.profile['budget'] = 0  # Costs are not considered for measured GPUs.
+        # Another process keeps taking the admission lock; the assessment must retry, not end.
+        import fcntl, threading
+        lock_path = self.home / '.local/state/cloud-compute-skill/reservations/admission.lock'
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        done = threading.Event()
+
+        def contend():
+            with lock_path.open('ab') as lock:
+                while not done.is_set():
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                    time.sleep(.3)
+                    fcntl.flock(lock, fcntl.LOCK_UN)
+                    time.sleep(.05)
+
+        holder = threading.Thread(target=contend, daemon=True)
+        holder.start()
+        try:
+            result, directory = self.run_job('--allow-cloud')
+        finally:
+            done.set()
+            holder.join(2)
+        summary = json.loads(result.stdout)
+        self.assertNotIn('Background compute assessment ended', result.stderr)
+        cuda = [job['id'] for job in summary['jobs'] if job.get('backend_reported') == 'cuda']
+        self.assertGreaterEqual(len(cuda), 3, result.stderr[-3000:])
+        self.assertEqual(summary['backend'], 'mixed')
+        self.assertIn('demo', summary['cuda_measurement']['seconds_per_local_second'])
+        self.assertEqual(sorted(job['state'] for job in summary['jobs']), ['succeeded'] * 4)
+        self.assertLess(summary['total_seconds'], 14)  # Local alone takes 24 s.
+
+    def test_reservation_survives_a_prune_between_create_and_lock(self):
+        import fcntl
+        from contextlib import ExitStack
+        from unittest.mock import patch
+        import runtime.cloud_compute as cc
+
+        with patch.dict(os.environ, HOME=str(self.home)):
+            cc.reservation_path().mkdir(parents=True, exist_ok=True)
+            real = fcntl.flock
+
+            def flock_after_prune(fd, op):
+                if op == fcntl.LOCK_EX:
+                    cc.active_reservations('demo', prune=True)  # Another session prunes in the gap.
+                return real(fd, op)
+
+            with ExitStack() as scope, patch.object(cc.fcntl, 'flock', flock_after_prune):
+                route = {'lanes': [{'host': {'ssh': 'demo'}}]}
+                cc.reserve(route, scope)
+                self.assertEqual(cc.active_reservations('demo'), {route['lanes'][0]['reservation']})
+            self.assertEqual(cc.active_reservations('demo'), set())
+
+    def test_prune_removes_only_stale_unlocked_pending_reservations(self):
+        import fcntl
+        from unittest.mock import patch
+        import runtime.cloud_compute as cc
+
+        with patch.dict(os.environ, HOME=str(self.home)):
+            folder = cc.reservation_path() / 'demo'
+            folder.mkdir(parents=True, exist_ok=True)
+            stale, fresh, held = (folder / f'{name}.pending' for name in ('stale', 'fresh', 'held'))
+            for path in (stale, fresh, held):
+                path.touch()
+            for path in (stale, held):
+                os.utime(path, (time.time() - 120,) * 2)
+            with held.open('rb') as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)  # A live reservation still being published.
+                cc.active_reservations('demo', prune=True)
+                self.assertFalse(stale.exists())
+                self.assertTrue(fresh.exists())
+                self.assertTrue(held.exists())
+            cc.active_reservations('demo')  # Without prune nothing is removed.
+            self.assertTrue(fresh.exists())
+
+    def test_stalled_gpu_measurement_does_not_block_other_gpus(self):
+        # Two GPUs: one answers fast, the other's measurement hangs. The fast one must still take over,
+        # and the shard stuck on the slow GPU must not be started a second time on the fast one.
+        self.job.update(backend='auto', optimize='fastest', restart_safe=True,
+                        jobs=[self.shard(name, 6) for name in 'abcd'])
+        self.profile['local_slots'] = 1
+        fixture = self.profile['hosts'][0]
+        fixture.update(speedup=1, setup_seconds=.1, transfer_seconds=.01, tags=['cuda'], slots=4)
+        self.profile['hosts'] = [fixture, {**fixture, 'ssh': 'stall'}]
+        report = json.dumps({'os': 'Linux', 'arch': 'x86_64', 'visible_cpus': 8, 'running_jobs': 0,
+                             'memory_available_bytes': 8 << 30, 'cuda_devices': 1,
+                             'gpus': [{'cuda_device_0': True, 'vram_mib': 24000, 'vram_used_mib': 0,
+                                       'utilization_percent': 0}]})
+        (self.root / 'probe.json').write_text(report)
+        self.simulate_ssh('case "$command" in\n'
+                          '  *"capacity-only"*"mktemp"*) cat "%s"; echo; command="workspace=${command##*&& workspace=}";;\n'
+                          '  *"def local_capacity"*) cat "%s"; exit 0;;\n'
+                          'esac\n'
+                          'export TEST_CLOUD=1 TEST_HOST="$host"' % (self.root / 'probe.json', self.root / 'probe.json'))
+        with (self.root / 'script.py').open('a') as script:
+            script.write('import os, time\n'
+                         'if os.environ.get("CLOUD_COMPUTE_BACKEND") == "cuda":\n'
+                         '    if os.environ.get("TEST_HOST") == "stall":\n'
+                         '        time.sleep(30)\n'
+                         'else:\n'
+                         '    time.sleep(6)\n'
+                         'if os.environ.get("CLOUD_COMPUTE_BACKEND_REPORT"):\n'
+                         '    Path(os.environ["CLOUD_COMPUTE_BACKEND_REPORT"]).write_text(os.environ["CLOUD_COMPUTE_BACKEND"])\n')
+        result, _ = self.run_job('--allow-cloud')
+        summary = json.loads(result.stdout)
+        hosts = {job['id']: (job['host'], job.get('backend_reported')) for job in summary['jobs']}
+        self.assertIn('demo', summary['cuda_measurement']['seconds_per_local_second'], result.stderr[-3000:])
+        self.assertNotIn('stall', summary['cuda_measurement']['seconds_per_local_second'])
+        self.assertGreaterEqual(sum(value == ('demo', 'cuda') for value in hosts.values()), 2, hosts)
+        self.assertNotIn('stall', {host for host, _ in hosts.values()})
+        self.assertLess(summary['total_seconds'], 12)
+
+    def test_measured_gpu_takes_over_after_it_frees_up(self):
+        # Right after measurement another session reserves the GPU's whole capacity for 3 s.
+        # The run must keep re-deciding and move pending work once the GPU is free again.
+        import fcntl, threading
+        self.job.update(backend='auto', optimize='fastest', restart_safe=True,
+                        jobs=[self.shard(name, 6) for name in 'abcd'])
+        self.profile['local_slots'] = 1
+        self.profile['hosts'][0].update(speedup=1, setup_seconds=.1, transfer_seconds=.01, tags=['cuda'], slots=4)
+        report = json.dumps({'os': 'Linux', 'arch': 'x86_64', 'visible_cpus': 8, 'running_jobs': 0,
+                             'memory_available_bytes': 8 << 30, 'cuda_devices': 1,
+                             'gpus': [{'cuda_device_0': True, 'vram_mib': 24000, 'vram_used_mib': 0,
+                                       'utilization_percent': 0}]})
+        (self.root / 'probe.json').write_text(report)
+        self.simulate_ssh('case "$command" in\n'
+                          '  *"capacity-only"*"mktemp"*) cat "%s"; echo; command="workspace=${command##*&& workspace=}";;\n'
+                          '  *"def local_capacity"*) cat "%s"; exit 0;;\n'
+                          'esac\n'
+                          'export TEST_CLOUD=1' % (self.root / 'probe.json', self.root / 'probe.json'))
+        marker = self.root / 'measured'
+        with (self.root / 'script.py').open('a') as script:
+            script.write('import os, time\n'
+                         'if os.environ.get("CLOUD_COMPUTE_BACKEND") == "cuda":\n'
+                         f'    Path({str(marker)!r}).touch()\n'
+                         'else:\n'
+                         '    time.sleep(6)\n'
+                         'if os.environ.get("CLOUD_COMPUTE_BACKEND_REPORT"):\n'
+                         '    Path(os.environ["CLOUD_COMPUTE_BACKEND_REPORT"]).write_text(os.environ["CLOUD_COMPUTE_BACKEND"])\n')
+        folder = self.home / '.local/state/cloud-compute-skill/reservations/demo'
+        released = []
+
+        def occupy():
+            deadline = time.monotonic() + 15
+            while not marker.exists() and time.monotonic() < deadline:
+                time.sleep(.02)
+            folder.mkdir(parents=True, exist_ok=True)
+            handles = []
+            for index in range(8):
+                handle = (folder / f'other{index}.lock').open('wb')
+                fcntl.flock(handle, fcntl.LOCK_EX)
+                handles.append(handle)
+            time.sleep(3)
+            released.append(time.monotonic())
+            for handle in handles:
+                handle.close()
+                Path(handle.name).unlink(missing_ok=True)
+
+        holder = threading.Thread(target=occupy, daemon=True)
+        holder.start()
+        started = time.monotonic()
+        result, _ = self.run_job('--allow-cloud')
+        holder.join(5)
+        summary = json.loads(result.stdout)
+        cuda = [job['id'] for job in summary['jobs'] if job.get('backend_reported') == 'cuda']
+        self.assertTrue(released, 'The GPU was never occupied')
+        self.assertEqual(summary['switch']['backend'], 'cuda', result.stderr[-3000:])
+        self.assertGreaterEqual(len(cuda), 2)
+        self.assertLess(summary['total_seconds'], 14)
+
     def test_local_overrun_triggers_switch_to_remote(self):
         # The manifest declares 1 s, but the local shards really take far longer.
         self.job.update(restart_safe=True, jobs=[self.shard('a', 1), self.shard('b', 1)])
