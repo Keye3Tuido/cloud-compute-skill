@@ -12,6 +12,7 @@ FILES = (
     'AGENTS.global.md', 'AGENTS.md', 'LICENSE', 'README.md', 'SKILL.md', 'VERSION',
     'install_skill.py', 'update_skill.py', 'requirements-mcp.txt', 'mcp_relay.py', 'service_control.py',
     'runtime/cloud_compute.py', 'runtime/host_admin.py', 'runtime/host_probe.py', 'runtime/mcp_server.py',
+    'runtime/host_dashboard.py', 'runtime/host_dashboard.html', 'runtime/host_dashboard.css', 'runtime/host_dashboard.js',
     'examples/mcp.example.json', 'examples/profile.example.json', 'examples/setup.example.json',
 )
 

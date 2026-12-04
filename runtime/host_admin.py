@@ -1,6 +1,7 @@
 """Discover, inspect and enroll authorized SSH workers and prepare their environment."""
 
 import argparse
+from contextlib import ExitStack, contextmanager
 import fcntl
 import glob
 import json
@@ -37,9 +38,35 @@ def alias(value):
 
 def load_profile(path):
     profile = json.loads(path.read_text()) if path.exists() else {}
-    if not isinstance(profile, dict) or not isinstance(profile.get('hosts', []), list):
+    if not isinstance(profile, dict) or any(not isinstance(profile.get(key, []), list)
+                                            for key in ('hosts', 'inactive_hosts')):
         raise ValueError('Invalid worker profile')
     return profile
+
+
+@contextmanager
+def edit_profile(profile):
+    profile.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with profile.with_name(f'.{profile.name}.lock').open('a') as lock, ExitStack() as rollback:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        data = load_profile(profile)
+        yield data, rollback
+        atomic_write(profile, json.dumps(data, ensure_ascii=False, indent=2) + '\n',
+                     validate=lambda path: read_profile(path, True))
+        rollback.pop_all()
+
+
+def atomic_write(path, text, validate=None):
+    with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=path.parent, delete=False) as file:
+        temporary = Path(file.name)
+        try:
+            file.write(text)
+            file.flush()
+            if validate:
+                validate(temporary)
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
 
 
 def discover(profile, config=None):
@@ -70,8 +97,14 @@ def discover(profile, config=None):
                         visit(Path(file))
 
     visit(config)
-    configured = {host['ssh'] for host in load_profile(profile).get('hosts', [])}
-    return {'configured': sorted(configured), 'candidates': sorted(candidates - configured)}
+    data = load_profile(profile)
+    configured = {host['ssh'] for host in data.get('hosts', [])}
+    inactive = data.get('inactive_hosts', [])
+    result = {'configured': sorted(configured),
+              'candidates': sorted(candidates - configured - {host['ssh'] for host in inactive})}
+    if inactive:
+        result['inactive'] = inactive
+    return result
 
 
 def remote(name, command, timeout=20):
@@ -201,30 +234,31 @@ def enroll(profile, name, estimates):
     tags = strings(estimates.get('tags', []), 'tags')
     host = {**estimates, 'ssh': name,
             'tags': list(dict.fromkeys((probe['os'].lower(), probe['arch'], *tags)))}
-    profile.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with profile.with_name(f'.{profile.name}.lock').open('a') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        data = load_profile(profile)
+    with edit_profile(profile) as (data, _):
         hosts = data.setdefault('hosts', [])
         if any(worker['ssh'] == name for worker in hosts):
             raise ValueError(f'{name} is already configured')
-        hosts.append(host)
-        with tempfile.NamedTemporaryFile(mode='w', dir=profile.parent, delete=False) as file:
-            pending = Path(file.name)
-            try:
-                json.dump(data, file, ensure_ascii=False, indent=2)
-                file.write('\n')
-                file.flush()
-                read_profile(pending, True)
-                pending.replace(profile)
-            finally:
-                pending.unlink(missing_ok=True)
+        inactive = data.get('inactive_hosts', [])
+        previous = next((record for record in inactive if record['ssh'] == name), None)
+        if previous is not None:
+            host = {**previous, **host, 'authorization': 'authorized', 'configured': True}
+            host.pop('attention', None)
+            host.pop('registration_attempt', None)
+            read_profile(None, True, profile={'hosts': [dict(host)]})
+            inactive.remove(previous)
+        if host.get('enabled', True):
+            hosts.append(host)
+        else:
+            inactive.append(host)
     return {'profile': str(profile), 'host': host, 'environment': probe}
 
 
 def main(argv):
     parser = argparse.ArgumentParser(prog='cloud-compute-skill hosts', description=__doc__)
     actions = parser.add_subparsers(dest='action', required=True)
+    dashboard = actions.add_parser('dashboard', help='Open the local server management page')
+    dashboard.add_argument('--register', action='store_true', help='Open the registration form directly')
+    dashboard.add_argument('--no-open', action='store_true', help='Print the URL without opening a browser')
     commands = {name: actions.add_parser(name) for name in ('list', 'inspect', 'prepare', 'authorize', 'add')}
     for name, command in commands.items():
         if name in ('list', 'inspect'):
@@ -245,10 +279,17 @@ def main(argv):
     add.add_argument('--tag', action='append', default=[], dest='tags')
     add.add_argument('--work-root')
     args = parser.parse_args(argv)
+    if args.action == 'dashboard':
+        if __package__:
+            from .host_dashboard import serve
+        else:
+            from host_dashboard import serve
+        return serve(profile_path(), open_browser=not args.no_open, show_registration=args.register)
     if args.action == 'list':
         result = discover(profile_path(args.config))
     elif args.action == 'inspect':
-        configured = load_profile(profile_path(args.config)).get('hosts', [])
+        data = load_profile(profile_path(args.config))
+        configured = [*data.get('hosts', []), *data.get('inactive_hosts', [])]
         work_root = next((host.get('work_root') for host in configured if host['ssh'] == args.host), None)
         result = inspect_host(args.host, args.require, args.work_root or work_root)
     elif args.action == 'prepare':

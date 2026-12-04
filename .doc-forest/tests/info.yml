@@ -6,6 +6,8 @@ files:
     purpose: "验证选路时限、动态分片、容量预留、硬件探测和数据回传"
   - name: "test_host_admin.py"
     purpose: "验证候选发现、依赖检查、环境准备与主机登记"
+  - name: "test_host_dashboard.py"
+    purpose: "验证 SSH 命令解析、面板访问控制以及登记、停用和删除与调度配置的联动"
   - name: "test_mcp_server.py"
     purpose: "验证标准 MCP 连接、权限和可恢复提交"
   - name: "test_service.py"

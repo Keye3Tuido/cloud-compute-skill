@@ -8,6 +8,12 @@ files:
     core: true
   - name: "host_admin.py"
     purpose: "发现 SSH 别名，探测环境，执行准备配方并登记主机"
+  - name: "host_dashboard.py"
+    purpose: "按需启动仅限本机的服务器管理页，验证 SSH 授权并维护调度记录"
+    details: "通过同目录的 HTML、CSS 和 JavaScript 提供界面。待验证和停用记录与可调度主机分开保存。"
+    depends_on:
+      - target: "runtime/host_admin.py"
+        reason: "复用主机环境探测和固定配置的原子写入"
   - name: "host_probe.py"
     purpose: "采集本机和远端进程可见的硬件、负载与配额"
   - name: "mcp_server.py"

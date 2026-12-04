@@ -82,6 +82,24 @@ python3 ~/.agents/skills/cloud-compute-skill/update_skill.py apply
 
 ## 接入机器
 
+### 打开服务器管理面板
+
+可以对加载了本项目规则的本地 AI 说「我想自己配置一台算力服务器」或「打开服务器管理」，由 AI 打开登记表单或服务器列表。提出接入请求时如果还没提供代办所需的连接配置，也会打开表单。明确委托并提供配置时，AI 可按授权代办接入。
+
+在项目目录运行下列命令也可打开服务器列表。面板仅监听本机，按 `Ctrl+C` 关闭。
+
+```sh
+python3 cloud_compute.py hosts dashboard
+```
+
+加 `--register` 可直达登记表单。加 `--no-open` 可只获取打开地址。安装后的入口是 `python3 ~/.agents/skills/cloud-compute-skill/cloud_compute.py hosts dashboard`。
+
+面板按服务器展示 SSH 可达性、硬件、运行环境、配置的上下行速率和调度参数。登记支持 `ssh user@server`、`ssh -p 2222 user@server`、`ssh -l user server` 和本机已有的 SSH 别名。面板先验证公钥登录，再用本次输入的密码安装并验证公钥。密码仅用于本次尝试。勾选信任首次出现的主机密钥前，请确认服务器身份。
+
+授权失败时记录保留为待验证。需要 AI 接手时，用 `hosts list` 的 `inactive` 获取别名、原因和已有参数。按需由用户在 SSH 提示中完成认证，随后用 `hosts inspect` 检查环境、用 `hosts add` 补齐调度参数。授权、环境检查和参数都齐备后，启用的服务器才可以参与调度。停用和删除影响后续调度，删除仅移除本机记录和面板生成的连接别名。
+
+### 使用命令行接入
+
 为待执行的耗时任务直接用 `compute_plan` 或 `python3 cloud_compute.py plan`，探测由选路程序按需发起。会话首次评估传 `first_check=true` 或 `--first-check`。实际评估云端方案时，程序复用同次探测生成 `notice`，在首次评估、配置变化或可用状态变化时返回。主动查询服务器可用性用 `compute_check` 或 `python3 cloud_compute.py check`。
 
 本机需要 Python 3.9+ 和 OpenSSH。已开机的云实例可通过用户已有的 SSH 配置接入。新端点可将平台提供的主机、用户名、端口和身份文件写入 `~/.ssh/config`。首次连接先核对已知主机指纹并确认 SSH 能免交互登录。脚本沿用本机 SSH 密钥、认证代理及已知主机配置。
