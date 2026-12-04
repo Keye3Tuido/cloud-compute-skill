@@ -141,8 +141,13 @@ function renderDetail(record) {
   }
   card.append(rates);
 
-  const gpus = hardware?.gpus?.map((gpu) => [gpu.name, gpu.vram_mib == null ? undefined : number(gpu.vram_mib / 1024, ' GiB 显存')]
-    .filter(Boolean).join(' · ')) || [];
+  const gpuDetails = (hardware?.gpus ?? []).map((gpu, index) => {
+    const details = [gpu.name];
+    if (gpu.vram_mib != null) details.push(number(gpu.vram_mib / 1024, ' GiB 显存'));
+    details.push(`利用率 ${number(gpu.utilization_percent, '%')}`);
+    return [`GPU ${index + 1}`, details.filter(Boolean).join(' · ')];
+  });
+  if (!gpuDetails.length) gpuDetails.push(['GPU', hardware ? '未检出 GPU' : '未测出']);
   const cuda = hardware?.cuda_devices;
   card.append(section('CPU', [
     ['型号', hardware?.cpu || '未测出'],
@@ -151,7 +156,7 @@ function renderDetail(record) {
     ['当前利用率', number(hardware?.cpu_utilization_percent, '%')],
   ]));
   card.append(section('GPU 与 CUDA', [
-    ['GPU', gpus.join('、') || (hardware ? '未检出 GPU' : '未测出')],
+    ...gpuDetails,
     ['CUDA', cuda == null ? '未测出' : cuda > 0 ? `可用 · ${number(cuda)} 个 CUDA 设备` : '不可用'],
   ]));
   card.append(section('运行环境', [
