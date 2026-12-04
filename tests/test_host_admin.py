@@ -72,8 +72,8 @@ class HostAdminTests(unittest.TestCase):
                              {'configured': ['beta', 'other'], 'candidates': ['alpha', 'gamma']})
 
     def test_inspect_connected_host_with_no_python(self):
-        tools = [*host_admin.RUNNER_COMMANDS, 'uv']
-        report_lines = ['Linux', 'x86_64', '1', *['0' if x in ('python3', 'uv') else '1' for x in tools]]
+        tools = [name for name in (*host_admin.RUNNER_COMMANDS, 'uv') if name != 'python3']
+        report_lines = ['Linux', 'x86_64', 'actual-name', '1', '-', *['0' if x == 'uv' else '1' for x in tools]]
         response = subprocess.CompletedProcess([], 0, '\n'.join(report_lines), '')
         with patch('runtime.host_admin.ssh', return_value=response) as ssh:
             report = host_admin.inspect_host('new-box', ['uv'])
@@ -81,6 +81,22 @@ class HostAdminTests(unittest.TestCase):
         self.assertFalse(report['ready'])
         self.assertEqual(report['missing'], ['python3', 'uv'])
         self.assertEqual(ssh.call_count, 1)
+
+    def test_inspect_uses_conda_to_probe_hardware_without_changing_runner_requirements(self):
+        python = '/root/miniconda3/bin/python3'
+        response = subprocess.CompletedProcess([], 0, '\n'.join([
+            'Linux', 'x86_64', 'actual-name', '1', python, *['1'] * (len(host_admin.RUNNER_COMMANDS) - 1),
+        ]), '')
+        hardware = {'os': 'Linux', 'cpu': 'Xeon', 'gpus': [{'name': 'RTX 4090 D'}], 'cuda_devices': 1}
+        with patch.object(host_admin, 'remote', side_effect=[response, subprocess.CompletedProcess(
+                [], 0, json.dumps(hardware), '')]) as remote:
+            report = host_admin.inspect_host('new-box')
+        self.assertIn('miniconda3/bin/python3', remote.call_args_list[0].args[1])
+        self.assertTrue(remote.call_args.args[1].startswith(python + ' -c'))
+        self.assertEqual(report['hostname'], 'actual-name')
+        self.assertEqual(report['hardware'], hardware)
+        self.assertEqual(report['missing'], ['python3'])
+        self.assertFalse(report['ready'])
 
     def test_prepare_checks_skips_and_reports_failed_verification(self):
         recipe = {'check': [['uv', '--version']], 'setup': [['sh', '-c', 'install-example']]}

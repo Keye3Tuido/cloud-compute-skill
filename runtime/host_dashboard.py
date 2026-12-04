@@ -1,4 +1,4 @@
-"""On-demand loopback web page for managing the local worker profile."""
+"""On-demand loopback dashboard for SSH worker registration and inspection."""
 
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
@@ -16,21 +16,25 @@ import subprocess
 import sys
 import tempfile
 from threading import Event, Lock, Thread
+import time
+from urllib.parse import parse_qs, urlsplit
 import webbrowser
 
 if __package__:
     from . import host_admin
-    from .cloud_compute import read_profile
+    from .cloud_compute import NETWORK_SAMPLE_BYTES, NETWORK_SAMPLE_TIMEOUT_SECONDS, measure_network
 else:
     import host_admin
-    from cloud_compute import read_profile
+    from cloud_compute import NETWORK_SAMPLE_BYTES, NETWORK_SAMPLE_TIMEOUT_SECONDS, measure_network
 
 
-REQUIRED_METRICS = {'speedup', 'up_mbps', 'down_mbps'}
 ASSETS = {'/': ('host_dashboard.html', 'text/html'), '/dashboard.css': ('host_dashboard.css', 'text/css'),
           '/dashboard.js': ('host_dashboard.js', 'text/javascript')}
+
+
 ATTENTION_AUTH = 'authorization_failed'
 KEY_CREATION = Lock()
+REGISTRATION_TIMEOUT = 120
 
 
 def parse_ssh(command):
@@ -78,27 +82,27 @@ def parse_ssh(command):
     return name, user, int(port_text) if port_text is not None else None
 
 
-def edit_ssh_alias(path, name, rollback, connection=None):
-    """Maintain only the block owned by this dashboard record."""
+def update_ssh_alias(path, name, rollback, connection=None):
     start = f'# cloud-compute-skill begin {name}\n'
     end = f'# cloud-compute-skill end {name}\n'
     existed = path.exists()
     original = path.read_bytes().decode() if existed else ''
-    clean = re.sub(re.escape(start) + r'.*?' + re.escape(end), '', original, flags=re.DOTALL)
-    if connection is not None:
-        if original != clean or re.search(rf'^\s*host[\s=]+[^#\n]*\b{re.escape(name)}(?:\s|$)',
-                                          clean, flags=re.MULTILINE | re.IGNORECASE):
+    if connection is None:
+        text = re.sub(r'^' + re.escape(start) + r'.*?^' + re.escape(end), '', original,
+                      flags=re.MULTILINE | re.DOTALL)
+    else:
+        if re.search(rf'^\s*host[\s=]+[^#\n]*\b{re.escape(name)}(?:\s|$)',
+                     original, flags=re.MULTILINE | re.IGNORECASE):
             raise ValueError('生成的 SSH 别名已存在。')
         directives = [f'Host {name}', f'    HostName {connection["host"]}']
         if connection['user']:
             directives.append(f'    User {connection["user"]}')
         if connection['port'] is not None:
             directives.append(f'    Port {connection["port"]}')
-        # Close the new Host section so existing global directives keep their scope.
-        clean = start + '\n'.join(directives) + '\nHost *\n' + end + clean
-    if clean != original:
+        text = start + '\n'.join(directives) + '\nHost *\n' + end + original
+    if text != original:
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        host_admin.atomic_write(path, clean)
+        host_admin.atomic_write(path, text)
         if existed:
             rollback.callback(host_admin.atomic_write, path, original)
         else:
@@ -146,21 +150,25 @@ def password_ssh(argv, password, public_key):
                 worker.join()
 
 
-def authorize_with_password(name, password, trust_new_host):
+def authorize_with_password(name, password):
     identity = Path.home() / '.ssh' / 'id_ed25519'
     public = identity.with_suffix('.pub')
     options = ['ssh', '-T', '-o', 'ConnectTimeout=8', '-o', 'ControlPath=none', '-o', 'ClearAllForwardings=yes',
                '-o', 'ForwardAgent=no']
-    strict = 'accept-new' if trust_new_host else 'yes'
 
     def ready(checking):
         verify = [*options, '-o', 'BatchMode=yes', '-o', 'PreferredAuthentications=publickey',
                   '-o', f'StrictHostKeyChecking={checking}', '--', name, 'true']
-        return subprocess.run(verify, stdin=subprocess.DEVNULL, capture_output=True, timeout=12).returncode == 0
+        return subprocess.run(verify, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                              errors='replace', timeout=12, env={**os.environ, 'LC_ALL': 'C'})
 
     try:
-        if ready(strict):
+        initial = ready('accept-new')
+        if initial.returncode == 0:
             return {'ready': True}
+        error = initial.stderr.lower()
+        if 'host identification has changed' in error or 'host key verification failed' in error:
+            return {'ready': False, 'attention': 'host_key'}
         if not password:
             return {'ready': False, 'attention': 'key_required'}
         with KEY_CREATION:
@@ -176,7 +184,7 @@ def authorize_with_password(name, password, trust_new_host):
         install = ('umask 077; IFS= read -r key && mkdir -p "$HOME/.ssh" && '
                    'file="$HOME/.ssh/authorized_keys" && touch "$file" && '
                    '(grep -Fqx -- "$key" "$file" || printf "\\n%s\\n" "$key" >> "$file")')
-        result = password_ssh([*options, '-o', f'StrictHostKeyChecking={strict}', '-o', 'BatchMode=no',
+        result = password_ssh([*options, '-o', 'StrictHostKeyChecking=yes', '-o', 'BatchMode=no',
                                '-o', 'PreferredAuthentications=password', '-o', 'NumberOfPasswordPrompts=1',
                                '--', name, install], password, key + '\n')
         if result.returncode:
@@ -186,9 +194,13 @@ def authorize_with_password(name, password, trust_new_host):
             if 'permission denied' in error:
                 return {'ready': False, 'attention': 'password_rejected'}
             return {'ready': False, 'attention': ATTENTION_AUTH}
-        return {'ready': ready('yes'), 'attention': 'key_verification'}
+        return {'ready': ready('yes').returncode == 0, 'attention': 'key_verification'}
     except (OSError, subprocess.SubprocessError, UnicodeError):
         return {'ready': False, 'attention': ATTENTION_AUTH}
+
+
+def registration_in_progress(record):
+    return bool(record.get('registration_attempt') and time.time() < record.get('registration_expires', 0))
 
 
 class Dashboard:
@@ -197,77 +209,101 @@ class Dashboard:
         self.ssh_config = (ssh_config or Path.home() / '.ssh' / 'config').resolve()
 
     def records(self):
-        data = host_admin.load_profile(self.profile)
-        return [{**host, 'scheduled': group == 'hosts'} for group in ('hosts', 'inactive_hosts')
-                for host in data.get(group, [])]
+        profile = host_admin.load_profile(self.profile)
+        return [{'ssh': host['ssh'], 'enabled': host.get('enabled', True),
+                 'connection': host.get('connection'), 'work_root': host.get('work_root'),
+                 'authorization': host.get('authorization'),
+                 'attention': ('authorization_failed' if host.get('attention') == 'verification_needed'
+                               and not registration_in_progress(host) else host.get('attention'))}
+                for group in ('hosts', 'inactive_hosts') for host in profile.get(group, [])]
 
-    def status(self):
+    def status(self, *, measure=None):
         def inspect(record):
-            return host_admin.inspect_host(record['ssh'], work_root=record.get('work_root'))
-
-        eligible = [record for record in self.records() if record.get('enabled', True)]
-        with ThreadPoolExecutor(max_workers=8) as pool:
-            probes = list(pool.map(inspect, eligible))
-        for probe in probes:
-            # Remote diagnostics are kept out of the browser. Show the connection result and tool checks.
+            probe = host_admin.inspect_host(record['ssh'], work_root=record['work_root'])
+            if record['ssh'] == measure:
+                rates = self.sample(record) if probe.get('reachable') else {}
+                probe['network'] = {'state': 'measured' if rates else 'unavailable', **rates,
+                                    'observed_at': datetime.now(timezone.utc).isoformat()}
             probe.pop('error', None)
+            return probe
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            probes = list(pool.map(inspect, (host for host in self.records()
+                                             if host['enabled'] and host['authorization'] != 'pending')))
         return {'observed_at': datetime.now(timezone.utc).isoformat(), 'probes': probes}
 
-    def register(self, request):
-        target, user, port = parse_ssh(request.get('command'))
-        password = request.get('password', '')
-        trust = request.get('trust_new_host', False)
-        if (not isinstance(password, str) or len(password) > 1024 or any(c in password for c in '\0\r\n')
-                or type(trust) is not bool):
+    @staticmethod
+    def sample(record):
+        # The link can be sampled even when the remote runtime lacks Python.
+        size = NETWORK_SAMPLE_BYTES
+        command = (f'printf R && head -c {size} >/dev/null && printf U '
+                   f'&& dd if=/dev/urandom bs={size} count=1 2>/dev/null')
+        try:
+            return measure_network(record, time.monotonic() + NETWORK_SAMPLE_TIMEOUT_SECONDS,
+                                   Event(), command=command)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return {}
+
+    def register(self, command, password):
+        target, user, port = parse_ssh(command)
+        if not isinstance(password, str) or len(password) > 1024 or any(c in password for c in '\0\r\n'):
             raise ValueError('SSH 密码格式无效。')
-        metrics = request.get('metrics', {})
-        if not isinstance(metrics, dict) or set(metrics) - host_admin.METRICS:
-            raise ValueError('调度参数格式无效。')
-        if metrics and not REQUIRED_METRICS <= metrics.keys():
-            raise ValueError('请同时填写速度比、上传速率和下载速率。')
         managed = user is not None or port is not None or not host_admin.ID.fullmatch(target) or target == 'local'
-        digest = hashlib.sha256(repr((target, user, port)).encode()).hexdigest()[:12]
-        name = f'cc-{target.replace(":", "-")[:36]}-{digest}' if managed else target
-        connection = {'host': target, 'user': user, 'port': port} if managed else None
-        if metrics:
-            read_profile(None, True, profile={'hosts': [{'ssh': name, **metrics}]})
+        if managed:
+            digest = hashlib.sha256(repr((target, user, port)).encode()).hexdigest()[:12]
+            name = f'cc-{target.replace(":", "-")[:36]}-{digest}'
+            connection = {'host': target, 'user': user, 'port': port}
+        else:
+            name, connection = target, None
         attempt = secrets.token_hex(16)
-        record = {'ssh': name, **metrics, 'authorization': 'pending', 'configured': False,
-                  'attention': 'verification_needed', 'registration_attempt': attempt}
-        if connection:
-            record['connection'] = connection
         with host_admin.edit_profile(self.profile) as (data, rollback):
-            if any(host['ssh'] == name for group in ('hosts', 'inactive_hosts') for host in data.get(group, [])):
-                raise ValueError('该 SSH 服务器已登记。')
-            if managed:
-                edit_ssh_alias(self.ssh_config, name, rollback, connection)
-            data.setdefault('inactive_hosts', []).append(record)
-        result = authorize_with_password(name, password, trust)
-        probe = host_admin.inspect_host(name, work_root=metrics.get('work_root')) if result['ready'] else {}
+            inactive = data.setdefault('inactive_hosts', [])
+            record = next((host for host in inactive if host['ssh'] == name), None)
+            if (any(host['ssh'] == name for host in data.get('hosts', []))
+                    or (record and (record.get('configured') or registration_in_progress(record)
+                                    or record.get('connection') != connection))):
+                raise ValueError('该服务器已登记或正在验证。')
+            if record is None:
+                record = {'ssh': name}
+                if connection:
+                    update_ssh_alias(self.ssh_config, name, rollback, connection)
+                    record['connection'] = connection
+                inactive.append(record)
+            record.update(authorization='pending', attention='verification_needed', registration_attempt=attempt,
+                          registration_expires=time.time() + REGISTRATION_TIMEOUT)
+        result = authorize_with_password(name, password)
+        probe = host_admin.inspect_host(name, work_root=record.get('work_root')) if result['ready'] else {}
+        rates = self.sample(record) if probe.get('reachable') else {}
         with host_admin.edit_profile(self.profile) as (data, _):
             inactive = data.get('inactive_hosts', [])
-            current = next((item for item in inactive if item['ssh'] == name), None)
-            if (current is None or current.get('registration_attempt') != attempt
-                    or current.get('authorization') != 'pending'):
-                return current
+            current = next((host for host in inactive if host['ssh'] == name), None)
+            if current is None or current.get('registration_attempt') != attempt:
+                raise ValueError('登记状态已变化，请刷新后查看。')
             current.pop('registration_attempt')
+            current.pop('registration_expires')
             if result['ready']:
-                current['authorization'] = 'authorized'
-                if probe.get('ready') and metrics:
+                current.update(authorization='authorized', **rates)
+                if rates and 'speedup' not in current:
+                    current.update(speedup=1, speedup_source='task')
+                if probe.get('ready') and all(key in current for key in ('speedup', 'up_mbps', 'down_mbps')):
                     current['configured'] = True
-                    current['tags'] = list(dict.fromkeys([probe['os'].lower(), probe['arch'], *metrics.get('tags', [])]))
+                    current['tags'] = list(dict.fromkeys([probe['os'].lower(), probe['arch'], *current.get('tags', [])]))
                     current.pop('attention', None)
                     if current.get('enabled', True):
                         inactive.remove(current)
                         data.setdefault('hosts', []).append(current)
                 else:
-                    current['attention'] = 'metrics_needed' if probe.get('ready') else 'environment_needed'
+                    current['attention'] = 'network_needed' if probe.get('ready') else 'environment_needed'
             else:
                 current['attention'] = result.get('attention', ATTENTION_AUTH)
-        return current
+        return {'ssh': name, 'authorization': current['authorization'], 'attention': current.get('attention')}
+
 
     def change(self, name, action):
-        host_admin.alias(name)
+        if not isinstance(name, str) or not host_admin.ID.fullmatch(name) or name == 'local':
+            raise ValueError('无效的 SSH 别名。')
+        if action not in ('disable', 'enable', 'delete'):
+            raise ValueError('未知的服务器操作。')
         with host_admin.edit_profile(self.profile) as (data, rollback):
             active = data.setdefault('hosts', [])
             inactive = data.setdefault('inactive_hosts', [])
@@ -276,24 +312,24 @@ class Dashboard:
                 if record is not None:
                     break
             else:
-                raise ValueError('找不到该服务器。')
+                raise ValueError('找不到该服务器，请刷新列表。')
             if action == 'delete':
+                if registration_in_progress(record):
+                    raise ValueError('正在验证服务器，请等验证结束后再删除。')
                 group.remove(record)
                 if record.get('connection'):
-                    edit_ssh_alias(self.ssh_config, name, rollback)
+                    update_ssh_alias(self.ssh_config, name, rollback)
             elif action == 'disable':
                 record['enabled'] = False
                 if group is active:
                     record['configured'] = True
                     active.remove(record)
                     inactive.append(record)
-            elif action == 'enable':
+            else:
                 record.pop('enabled', None)
                 if group is inactive and record.get('configured'):
                     inactive.remove(record)
                     active.append(record)
-            else:
-                raise ValueError('未知的服务器操作。')
 
 
 class DashboardServer(ThreadingHTTPServer):
@@ -302,7 +338,6 @@ class DashboardServer(ThreadingHTTPServer):
         self.token = secrets.token_urlsafe(32)
         super().__init__(('127.0.0.1', 0), DashboardHandler)
         self.host_header = f'127.0.0.1:{self.server_port}'
-        self.origin = f'http://{self.host_header}'
 
 
 class DashboardHandler(BaseHTTPRequestHandler):
@@ -326,10 +361,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
     def json_response(self, status, value):
         self.respond(status, json.dumps(value, ensure_ascii=False).encode())
 
-    def permitted(self, *, api=False, write=False):
+    def permitted(self, *, api=False):
         if self.headers.get('Host') != self.server.host_header:
-            return False
-        if write and self.headers.get('Origin') != self.server.origin:
             return False
         return not api or secrets.compare_digest(self.headers.get('X-Dashboard-Token', '').encode(),
                                                  self.server.token.encode())
@@ -344,45 +377,48 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 self.respond(200, Path(__file__).with_name(file).read_bytes(), content_type)
             elif self.path == '/api/hosts':
                 self.json_response(200, {'hosts': self.server.dashboard.records()})
-            elif self.path == '/api/status':
-                self.json_response(200, self.server.dashboard.status())
+            elif (url := urlsplit(self.path)).path == '/api/status':
+                measure = parse_qs(url.query).get('measure', [None])[0]
+                self.json_response(200, self.server.dashboard.status(measure=measure))
             else:
                 self.json_response(404, {'error': '页面不存在。'})
         except (ValueError, OSError, KeyError, TypeError):
-            self.json_response(500, {'error': '无法读取本机服务器记录。请检查配置文件。'})
+            self.json_response(500, {'error': '无法读取本机算力配置。'})
 
     def do_POST(self):
-        if not self.permitted(api=True, write=True):
+        if not self.permitted(api=True) or self.headers.get('Origin') != f'http://{self.server.host_header}':
             self.json_response(403, {'error': '请使用终端给出的完整面板地址。'})
             return
+        if self.path not in ('/api/hosts', '/api/hosts/change'):
+            self.json_response(404, {'error': '页面不存在。'})
+            return
         try:
-            size = int(self.headers.get('Content-Length', 0))
+            size = int(self.headers.get('Content-Length', '0'))
             if not 0 < size <= 16384 or self.headers.get_content_type() != 'application/json':
-                raise ValueError('请求格式无效。')
-            body = json.loads(self.rfile.read(size))
-            if not isinstance(body, dict):
+                raise ValueError('登记请求格式无效。')
+            try:
+                request = json.loads(self.rfile.read(size))
+            except (ValueError, UnicodeError):
+                raise ValueError('登记请求格式无效。') from None
+            expected = {'command', 'password'} if self.path == '/api/hosts' else {'ssh', 'action'}
+            if not isinstance(request, dict) or request.keys() != expected:
                 raise ValueError('请求格式无效。')
             if self.path == '/api/hosts':
-                self.server.dashboard.register(body)
-            elif self.path == '/api/hosts/change' and isinstance(body.get('ssh'), str):
-                self.server.dashboard.change(body['ssh'], body.get('action'))
+                self.json_response(200, self.server.dashboard.register(request['command'], request['password']))
             else:
-                self.json_response(404, {'error': '操作不存在。'})
-                return
-            self.json_response(200, {'ok': True})
-        except json.JSONDecodeError:
-            self.json_response(400, {'error': '请求格式无效。'})
+                self.server.dashboard.change(request['ssh'], request['action'])
+                self.json_response(200, {'ok': True})
         except ValueError as error:
             self.json_response(400, {'error': str(error)})
         except (OSError, KeyError, TypeError):
-            self.json_response(500, {'error': '无法更新本机服务器记录。请刷新后核对。'})
+            self.json_response(500, {'error': '无法完成操作。请检查本机算力配置。'})
 
 
 def serve(profile, *, open_browser=True, show_registration=False):
     with DashboardServer(Dashboard(profile)) as server:
         destination = '/register' if show_registration else ''
-        url = f'{server.origin}/#{server.token}{destination}'
-        print(f'服务器管理面板\n{url}\n按 Ctrl+C 关闭。', flush=True)
+        url = f'http://{server.host_header}/#{server.token}{destination}'
+        print(f'服务器探测面板\n{url}\n按 Ctrl+C 关闭。', flush=True)
         if open_browser:
             Thread(target=webbrowser.open, args=(url,), daemon=True).start()
         try:

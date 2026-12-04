@@ -14,6 +14,7 @@ import math
 import os
 from pathlib import Path, PurePosixPath
 import re
+import select
 import shlex
 import shutil
 import signal
@@ -36,6 +37,8 @@ SSH = ['ssh', '-T', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes',
        '-o', 'ConnectTimeout=10', '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=2']
 LOCAL = {'ssh': 'local', 'speedup': 1, 'price_per_hour': 0}
 SSH_PROBE_TIMEOUT_SECONDS = 15
+NETWORK_SAMPLE_BYTES = 256 * 1024
+NETWORK_SAMPLE_TIMEOUT_SECONDS = 4
 PROBE_MAX_AGE_SECONDS = 5
 GPU_TAGS = {'cuda', 'gpu', 'rocm'}
 
@@ -170,6 +173,8 @@ def read_profile(config, allow_cloud, *, profile=None):
     hosts = []
     seen = {'local'}
     for host in profile.get('hosts', []) if allow_cloud else []:
+        if host.get('enabled') is False:
+            continue
         name = host['ssh']
         if not isinstance(name, str) or not ID.fullmatch(name) or name in seen:
             raise ValueError(f'Invalid or duplicate SSH alias: {name}')
@@ -371,6 +376,14 @@ def probe_ssh(host, command, timeout, stop):
 def default_profile(config):
     default = Path.home() / '.config' / 'cloud-compute-skill' / 'profile.json'
     return config or (default if default.is_file() else None)
+
+
+def active_worker_names(config):
+    try:
+        profile = json.loads(config.read_text())
+        return {host['ssh'] for host in profile.get('hosts', []) if host.get('enabled') is not False}
+    except (OSError, ValueError, AttributeError, TypeError, KeyError):
+        return set()
 
 
 def probe_hosts(local, hosts, *, include_local=True, connectivity_only=False, local_snapshot=None, stop=None,
@@ -665,6 +678,88 @@ def kill_group(child):
         pass
 
 
+NETWORK_SAMPLE = """
+# CLOUD_COMPUTE_NETWORK_SAMPLE
+import os, sys
+size = int(sys.argv[1])
+payload = os.urandom(size)
+out = sys.stdout.buffer
+out.write(b'R')
+out.flush()
+if len(sys.stdin.buffer.read(size)) != size:
+    sys.exit(1)
+out.write(b'U')
+out.flush()
+out.write(payload)
+out.flush()
+"""
+
+
+def measure_network(host, deadline, stop, *, command=None):
+    """Measure both directions within one SSH session, excluding connection setup."""
+    size = NETWORK_SAMPLE_BYTES
+    if command is None:
+        command = shlex.join(['python3', '-c', NETWORK_SAMPLE, str(size)])
+    argv = [*SSH, '--', host['ssh'], command]
+    deadline = min(deadline, time.monotonic() + NETWORK_SAMPLE_TIMEOUT_SECONDS)
+    payload = memoryview(os.urandom(size))
+
+    def ready(fd, *, writing=False):
+        while not stop.is_set() and (remaining := deadline - time.monotonic()) > 0:
+            readable, writable, _ = select.select([] if writing else [fd], [fd] if writing else [], [],
+                                                  min(.05, remaining))
+            if readable or writable:
+                return
+        raise subprocess.TimeoutExpired(argv, NETWORK_SAMPLE_TIMEOUT_SECONDS)
+
+    def read(fd, count):
+        ready(fd)
+        data = os.read(fd, count)
+        if not data:
+            raise ValueError('Incomplete SSH network sample')
+        return data
+
+    with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                          start_new_session=True) as child:
+        try:
+            incoming, outgoing = child.stdout.fileno(), child.stdin.fileno()
+            os.set_blocking(outgoing, False)
+            if read(incoming, 1) != b'R':
+                raise ValueError('Invalid SSH network sample')
+            start = time.monotonic()
+            while payload:
+                ready(outgoing, writing=True)
+                try:
+                    payload = payload[os.write(outgoing, payload):]
+                except BlockingIOError:
+                    continue
+            child.stdin.close()
+            if read(incoming, 1) != b'U':
+                raise ValueError('Invalid SSH upload acknowledgement')
+            uploaded = time.monotonic()
+            remaining = size
+            while remaining:
+                remaining -= len(read(incoming, remaining))
+            downloaded = time.monotonic()
+            # Let OpenSSH exit normally after a valid exchange. Killing an exiting
+            # process group can fail and discard the completed measurements.
+            while child.poll() is None:
+                if stop.is_set() or (remaining := deadline - time.monotonic()) <= 0:
+                    raise subprocess.TimeoutExpired(argv, NETWORK_SAMPLE_TIMEOUT_SECONDS)
+                try:
+                    child.wait(timeout=min(.05, remaining))
+                except subprocess.TimeoutExpired:
+                    continue
+            if child.returncode:
+                raise subprocess.CalledProcessError(child.returncode, argv)
+            return {'up_mbps': size * 8 / (max(uploaded - start, 1e-6) * 1_000_000),
+                    'down_mbps': size * 8 / (max(downloaded - uploaded, 1e-6) * 1_000_000)}
+        finally:
+            if child.poll() is None:
+                kill_group(child)
+
+
+
 def stream(argv, prefix, cwd=None, completion=None, timeout=None, cancel=None):
     if cancel is not None and cancel.is_set():
         return None
@@ -922,6 +1017,11 @@ def execute(root, job, selected, output, report, policy, sample_worker, reservat
         return status
 
     local, hosts, budget, saving, dynamic = policy
+    dispatch_profile = default_profile(config)
+
+    def still_enabled(name):
+        return name == 'local' or dispatch_profile is None or name in active_worker_names(dispatch_profile)
+
     planning = planning or {}
     trial_aliases = planning.get('trial_aliases', ())
     probe_hosts_for_trial = [host for host in hosts if host['ssh'] in trial_aliases]
@@ -965,7 +1065,8 @@ def execute(root, job, selected, output, report, policy, sample_worker, reservat
                 remaining = max(sum(max(0, shard['local_seconds'] - (now - trial_started.get(shard['id'], now)))
                                     for shard in lane['jobs'] if shard['id'] not in trial_finished)
                                 for lane in selected['lanes'])
-                available = available_workers(probe_hosts_for_trial, inspection, batch, prune=True)
+                available = [host for host in available_workers(probe_hosts_for_trial, inspection, batch, prune=True)
+                             if still_enabled(host['ssh'])]
                 alternative = plan(batch, selected['lanes'][0]['host'], available, budget, saving, dynamic)[0]
                 if alternative['mode'] == 'local' or alternative['estimated_seconds'] >= remaining * (1 - saving):
                     return
@@ -988,8 +1089,13 @@ def execute(root, job, selected, output, report, policy, sample_worker, reservat
             lanes = [lane for _, lane in entries]
             host = lanes[0]['host']
             name = host['ssh']
+            withdrawn = {'host': name, 'stage': 'dispatch', 'failure_kind': 'worker_withdrawn',
+                         'error': 'SSH worker was disabled or removed from the local profile'}
+            if not still_enabled(name):
+                return [], [withdrawn], []
             shards = [shard for lane in lanes for shard in lane['jobs']]
             unavailable = Event()
+            removed = Event()
             retain = Event()
             with ExitStack() as stack:
                 try:
@@ -1021,6 +1127,10 @@ def execute(root, job, selected, output, report, policy, sample_worker, reservat
                         shard = dispatcher.claim(index) if rolling else next(fixed, None)
                         if shard is None:
                             break
+                        if not still_enabled(name):
+                            removed.set()
+                            unavailable.set()
+                            break
                         options = {}
                         if trial:
                             with trial_lock:
@@ -1050,6 +1160,8 @@ def execute(root, job, selected, output, report, policy, sample_worker, reservat
                     statuses = [status for lane in pool.map(run_lane, entries) for status in lane]
                 failures = [status for status in statuses if status['state'] == 'not_started' or
                             (unavailable.is_set() and status['state'] in ('unknown', 'result_unavailable'))]
+                if removed.is_set():
+                    failures.append(withdrawn)
                 return [status for status in statuses if status['state'] not in ('not_started', 'canceled')], failures, [
                     status['id'] for status in statuses if status['state'] == 'canceled']
 
@@ -1099,7 +1211,8 @@ def execute(root, job, selected, output, report, policy, sample_worker, reservat
         if not pending:
             break
         failed_hosts = {failure['host'] for failure in failures}
-        remaining_hosts = [host for host in remaining_hosts if host['ssh'] not in failed_hosts]
+        remaining_hosts = [host for host in remaining_hosts if host['ssh'] not in failed_hosts
+                           and still_enabled(host['ssh'])]
         if budget is not None:
             budget = max(0, budget - route['estimated_cost'] - additional_cost)
         batch = {**job, 'jobs': pending}

@@ -3,55 +3,50 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>服务器管理 · Cloud Compute</title>
+  <title>服务器探测 · Cloud Compute</title>
   <link rel="stylesheet" href="/dashboard.css">
   <script src="/dashboard.js" defer></script>
 </head>
 <body>
-  <header class="top"><div class="frame bar"><span class="brand"><span class="brand-mark" aria-hidden="true">▤</span> Cloud Compute</span><span class="session">本机管理面板</span></div></header>
+  <header class="top"><div class="frame bar"><span class="brand"><span class="brand-mark" aria-hidden="true">▤</span> Cloud Compute</span></div></header>
   <main class="frame">
     <div class="overview">
-      <div><h1>服务器管理</h1><p>查看 SSH 连通性、传输参数和调度配置。</p></div>
-      <button type="button" class="primary" id="new-host"><span aria-hidden="true">＋</span> 登记服务器</button>
+      <div><h1>服务器探测</h1><p>查看已配置主机的连通性、硬件和 SSH 传输速率。</p></div>
+      <div class="actions">
+        <button type="button" id="refresh">刷新探测</button>
+        <button type="button" id="register" class="primary">登记服务器</button>
+      </div>
     </div>
-    <dl class="summary" aria-label="服务器概览">
-      <div><dt>服务器</dt><dd id="total">—</dd></div>
-      <div><dt>SSH 可达</dt><dd id="online">—</dd></div>
-      <div><dt>待验证</dt><dd id="pending">—</dd></div>
-      <div><dt>已停用</dt><dd id="disabled">—</dd></div>
-    </dl>
     <div class="section-head">
-      <div><h2>服务器列表</h2><p id="checked" role="status">正在读取记录…</p></div>
-      <button type="button" id="refresh">刷新状态</button>
+      <div><h2>服务器列表</h2><p id="checked" role="status">正在读取本机算力配置…</p></div>
     </div>
     <p id="page-error" class="message error" role="alert" hidden></p>
-    <div id="cards" class="cards"></div>
-    <section id="empty" class="empty" hidden><h3>还没有服务器记录</h3><p>登记一台可通过 SSH 登录的服务器，即可在这里检查连接和配置。</p><button id="empty-add" type="button">登记第一台服务器</button></section>
+    <div id="servers" class="servers" hidden>
+      <ul id="server-list" class="server-list" aria-label="服务器"></ul>
+      <section id="server-detail" aria-label="服务器详情"></section>
+    </div>
+    <section id="empty" class="empty" hidden><h3>暂无可探测的服务器</h3><p>面板读取本机算力配置中的 SSH 主机。</p></section>
   </main>
   <dialog id="registration" aria-labelledby="registration-title">
     <form id="host-form" autocomplete="off">
-      <div class="dialog-head"><h2 id="registration-title">登记服务器</h2><button class="icon" type="button" id="close-form" aria-label="关闭">×</button></div>
+      <h2 id="registration-title">登记服务器</h2>
       <label>SSH 命令<input name="command" required placeholder="ssh -p 2222 user@server.example" spellcheck="false" maxlength="1024"></label>
-      <label>SSH 密码 <span class="muted">已有公钥授权可留空</span><input name="password" type="password" autocomplete="new-password" maxlength="1024"></label>
-      <p class="hint">密码仅用于本次公钥授权。失败时保留待验证记录。</p>
-      <label class="check"><input name="trust" type="checkbox"><span>信任首次出现的主机密钥 <small>请先确认服务器地址和身份。</small></span></label>
-      <details class="form-metrics"><summary>调度参数 <span class="muted">可选</span></summary>
-        <p class="hint">有估值时填写下列三项。授权和环境检查通过后，服务器可参与调度。</p>
-        <div class="form-grid">
-          <label>速度比 ×<input name="speedup" type="number" min="0.000001" step="any" placeholder="2"></label>
-          <label>上传 Mbps<input name="up_mbps" type="number" min="0.000001" step="any" placeholder="50"></label>
-          <label>下载 Mbps<input name="down_mbps" type="number" min="0.000001" step="any" placeholder="100"></label>
-        </div>
-      </details>
+      <label>SSH 密码 <span>已开通免密登录可留空</span><input name="password" type="password" autocomplete="new-password" maxlength="1024"></label>
       <p id="form-error" class="message error" role="alert" hidden></p>
-      <div class="dialog-actions"><button type="button" id="cancel-form">取消</button><button type="submit" class="primary" id="submit-form">登记并验证</button></div>
+      <div class="actions">
+        <button id="cancel-registration" type="button">取消</button>
+        <button id="submit-registration" type="submit" class="primary">登记并验证</button>
+      </div>
     </form>
   </dialog>
   <dialog id="confirm-delete" aria-labelledby="delete-title">
     <form method="dialog">
       <h2 id="delete-title">删除服务器记录</h2>
       <p id="delete-copy"></p>
-      <div class="dialog-actions"><button value="cancel" autofocus>取消</button><button class="danger solid" value="delete">删除记录</button></div>
+      <div class="actions">
+        <button value="cancel" autofocus>取消</button>
+        <button value="delete" class="danger">删除记录</button>
+      </div>
     </form>
   </dialog>
 </body>

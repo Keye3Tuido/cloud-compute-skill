@@ -10,13 +10,46 @@ import time
 
 
 WORKER_MARKER = "cloud-compute-skill-worker"
+CUDA_PROBE = '''
+import ctypes
+
+try:
+    driver = ctypes.CDLL('libcuda.so.1')
+except OSError:
+    print(0)
+else:
+    count = ctypes.c_int()
+    if driver.cuInit(0) != 0 or driver.cuDeviceGetCount(ctypes.byref(count)) != 0:
+        print(0)
+    else:
+        device = ctypes.c_int()
+        bus = ctypes.create_string_buffer(32)
+        if count.value > 0 and driver.cuDeviceGet(ctypes.byref(device), 0) == 0:
+            driver.cuDeviceGetPCIBusId(bus, len(bus), device)
+        print(count.value, bus.value.decode('ascii'))
+'''
 
 
-def command(*argv, fallback=""):
+def command(*argv, fallback="", timeout=5):
     try:
-        return subprocess.run(argv, capture_output=True, text=True, check=True, timeout=5).stdout.strip()
+        return subprocess.run(argv, capture_output=True, text=True, check=True, timeout=timeout).stdout.strip()
     except (OSError, subprocess.SubprocessError):
         return fallback
+
+
+def cuda_probe(system):
+    if system != 'Linux':
+        return 0, None
+    result = command(sys.executable, '-c', CUDA_PROBE, fallback=None, timeout=2)
+    if result is None:
+        return None, None
+    count, _, bus = result.partition(' ')
+    return (int(count) if count.isdigit() else None), bus or None
+
+
+def pci_address(value):
+    domain, _, address = value.lower().partition(':')
+    return domain.lstrip('0'), address
 
 
 def read(path):
@@ -193,15 +226,17 @@ def collect(*, capacity_only=False, check_gpu=True):
                             'cores': item.get('sppci_cores')})
         except ValueError:
             pass
-    output = (command('nvidia-smi', '--query-gpu=name,memory.total,memory.used,utilization.gpu',
+    cuda_devices, cuda_bus = cuda_probe(system) if check_gpu else (0, None)
+    output = (command('nvidia-smi', '--query-gpu=name,memory.total,memory.used,utilization.gpu,pci.bus_id',
                       '--format=csv,noheader,nounits') if check_gpu else '')
     for line in output.splitlines():
         items = [part.strip() for part in line.split(',')]
-        if len(items) == 4:
-            name, vram, used, load = items
+        if len(items) == 5:
+            name, vram, used, load, bus = items
             gpu.append({'name': name, 'vram_mib': positive_integer(vram),
                         'vram_used_mib': int(used) if used.isdigit() else None,
-                        'utilization_percent': int(load) if load.isdigit() else None})
+                        'utilization_percent': int(load) if load.isdigit() else None,
+                        'cuda_device_0': bool(cuda_bus and pci_address(cuda_bus) == pci_address(bus))})
     if output and not capacity_only:
         pids = command('nvidia-smi', '--query-compute-apps=pid', '--format=csv,noheader,nounits',
                        fallback=None)
@@ -217,7 +252,8 @@ def collect(*, capacity_only=False, check_gpu=True):
                             'vram_mib': total >> 20,
                             'vram_used_mib': int(used) >> 20 if used.isdigit() else None,
                             'utilization_percent': int(busy) if busy.isdigit() else None})
-    return {'os': system, 'arch': platform.machine(), 'cpu': cpu, 'logical_cpus': logical,
+    return {**({'cuda_devices': cuda_devices} if check_gpu and cuda_devices is not None else {}),
+            'os': system, 'arch': platform.machine(), 'cpu': cpu, 'logical_cpus': logical,
             'visible_cpus': visible, 'cpu_quota': quota, 'cpu_utilization_percent': cpu_usage,
             'memory_bytes': memory, 'memory_limit_bytes': memory_limit,
             'memory_available_bytes': memory_available, 'gpus': gpu,

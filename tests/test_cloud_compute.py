@@ -60,6 +60,41 @@ class CloudComputeTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         return result, Path(json.loads(result.stdout)['directory'])
 
+    def test_dashboard_withdraws_worker_before_next_queued_job(self):
+        from runtime.host_dashboard import Dashboard
+
+        self.profile['hosts'][0]['slots'] = 1
+        self.job['jobs'] = [self.shard('a'), self.shard('b')]
+        script = self.root / 'script.py'
+        workload = script.read_text()
+        dashboard = Dashboard(self.root / 'profile.json', self.home / '.ssh/config')
+        for action in ('disable', 'delete'):
+            with self.subTest(action=action):
+                started = self.root / f'{action}.started'
+                proceed = self.root / f'{action}.proceed'
+                script.write_text(workload + f'\nif sys.argv[1] == "a":\n'
+                                  f'    Path({str(started)!r}).touch()\n'
+                                  '    import time\n'
+                                  '    deadline = time.monotonic() + 8\n'
+                                  f'    while not Path({str(proceed)!r}).exists():\n'
+                                  '        assert time.monotonic() < deadline\n'
+                                  '        time.sleep(.02)\n')
+                argv, options = self.invocation('run', '--allow-cloud')
+                with subprocess.Popen(argv, **options, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as child:
+                    try:
+                        deadline = time.monotonic() + 7
+                        while child.poll() is None and not started.exists() and time.monotonic() < deadline:
+                            time.sleep(.02)
+                        self.assertTrue(started.exists(), 'First shard did not start')
+                        dashboard.change('demo', action)
+                    finally:
+                        proceed.touch()
+                        stdout, stderr = child.communicate(timeout=10)
+                self.assertEqual(child.returncode, 0, stderr)
+                jobs = json.loads(stdout)['jobs']
+                self.assertEqual([(job['id'], job['host'], job['state']) for job in jobs],
+                                 [('a', 'demo', 'succeeded'), ('b', 'local', 'succeeded')])
+
     def test_local_is_default_and_runs(self):
         self.assertEqual(self.plan()['selected']['mode'], 'local')
         result, directory = self.run_job()

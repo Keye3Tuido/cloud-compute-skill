@@ -145,8 +145,15 @@ def inspect_host(name, required=(), work_root=None):
                                   or any(char in work_root for char in '\0\r\n')):
         raise ValueError('work_root must be an absolute remote directory')
     root = '"$HOME"' if work_root is None else shlex.quote(work_root)
-    statement = f'uname -s; uname -m; if [ -d {root} ] && [ -w {root} ]; then echo 1; else echo 0; fi; '
-    statement += 'for tool in ' + shlex.join(commands) + '; do if command -v "$tool" >/dev/null 2>&1; then echo 1; else echo 0; fi; done'
+    statement = f'uname -s; uname -m; uname -n; if [ -d {root} ] && [ -w {root} ]; then echo 1; else echo 0; fi; '
+    statement += ('if command -v python3 >/dev/null 2>&1; then echo python3; else '
+                  'for python in "$HOME/miniconda3/bin/python3" "$HOME/anaconda3/bin/python3" '
+                  '"$HOME/miniforge3/bin/python3" /opt/conda/bin/python3; do '
+                  'if [ -x "$python" ]; then printf "%s\\n" "$python"; break; fi; done; '
+                  '[ -x "$python" ] || echo -; fi; ')
+    tools = [name for name in commands if name != 'python3']
+    statement += ('for tool in ' + shlex.join(tools) + '; do '
+                  'if command -v "$tool" >/dev/null 2>&1; then echo 1; else echo 0; fi; done')
     try:
         reply = remote(name, statement)
     except (OSError, subprocess.SubprocessError) as error:
@@ -155,21 +162,24 @@ def inspect_host(name, required=(), work_root=None):
         return {'host': name, 'reachable': False, 'ready': False,
                 'error': reply.stderr.strip()[-2000:] or f'SSH exit code {reply.returncode}'}
     lines = reply.stdout.splitlines()
-    if len(lines) != 3 + len(commands) or any(value not in ('0', '1') for value in lines[2:]):
+    if len(lines) != 5 + len(tools) or any(value not in ('0', '1') for value in (lines[3], *lines[5:])):
         return {'host': name, 'reachable': True, 'ready': False, 'error': 'Unexpected remote shell output'}
-    system, arch, writable, *available = lines
-    missing = [cmd for cmd, present in zip(commands, available) if present == '0']
-    result = {'host': name, 'reachable': True, 'os': system, 'arch': arch,
+    system, arch, hostname, writable, python, *available = lines
+    # An alternate interpreter can inspect hardware, but tasks still require python3 on PATH.
+    present = dict(zip(tools, available), python3='1' if python == 'python3' else '0')
+    missing = [cmd for cmd in commands if present[cmd] == '0']
+    result = {'host': name, 'reachable': True, 'os': system, 'arch': arch, 'hostname': hostname,
               'work_root_writable': writable == '1', 'missing': missing}
-    if 'python3' not in missing:
+    if python != '-':
         source = Path(host_probe.__file__).read_text()
         try:
-            hardware = remote(name, shlex.join(['python3', '-c', source]))
+            hardware = remote(name, shlex.join([python, '-c', source]))
             if hardware.returncode == 0:
                 result['hardware'] = json.loads(hardware.stdout)
         except (OSError, ValueError, subprocess.SubprocessError):
             pass
         if not isinstance(result.get('hardware'), dict) or 'os' not in result['hardware']:
+            result.pop('hardware', None)
             result['error'] = 'python3 could not complete the hardware probe'
     result['ready'] = writable == '1' and not missing and 'error' not in result
     return result
@@ -256,7 +266,7 @@ def enroll(profile, name, estimates):
 def main(argv):
     parser = argparse.ArgumentParser(prog='cloud-compute-skill hosts', description=__doc__)
     actions = parser.add_subparsers(dest='action', required=True)
-    dashboard = actions.add_parser('dashboard', help='Open the local server management page')
+    dashboard = actions.add_parser('dashboard', help='Open the local server monitoring page')
     dashboard.add_argument('--register', action='store_true', help='Open the registration form directly')
     dashboard.add_argument('--no-open', action='store_true', help='Print the URL without opening a browser')
     commands = {name: actions.add_parser(name) for name in ('list', 'inspect', 'prepare', 'authorize', 'add')}

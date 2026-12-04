@@ -14,8 +14,9 @@ description: 为耗时脚本、编译和批量测试评估本机与 SSH 算力�
 | 配置或管理服务器 | 按下列规则决定打开本机面板，还是为用户代办。 |
 | 安装、更新与排障 | 每个会话首次使用已安装版本时运行 `update_skill.py apply`。发现新版本并切换后重读本文件。按 [接入代理](README.md#接入代理) 和 [MCP 排障](README.md#mcp-排障) 核对工具与权限。 |
 
-## 用户自行配置或委托接入
+## 查看服务器或接入
 
-- 用户说「我想自己配一台服务器」，或提出接入请求但未提供代办所需的连接配置时，在用户电脑上运行 `python3 ~/.agents/skills/cloud-compute-skill/cloud_compute.py hosts dashboard --register`，直接打开登记表单。「打开服务器管理」「我要管理已有服务器」使用同一命令，省略 `--register`。
-- 保持启动面板的终端任务运行，拿到打开地址后即可回复。宿主可打开浏览器标签页时，用 `--no-open` 启动，再在宿主中打开终端输出的完整地址。若只能连接远端，用用户电脑上的本地启动命令作为入口。SSH 密码由用户在表单或 SSH 提示中填写。
-- 用户明确委托代办且提供足以定位目标的 SSH 配置时，读取已有记录和 `~/.config/cloud-compute-skill/profile.json`，按授权检查连接。必要时用 `hosts authorize ALIAS` 验证公钥，环境检查通过后用 `hosts add` 登记。接手面板的待验证记录时，先用 `hosts list` 查看 `inactive` 中的别名、原因和已填参数。见 [接入说明](README.md#接入机器)。
+- 用户要自行登记服务器时，在用户电脑上运行 `python3 ~/.agents/skills/cloud-compute-skill/cloud_compute.py hosts dashboard --register`，直接打开表单。
+- 用户要查看服务器状态、硬件或传输速率时，在用户电脑上运行 `python3 ~/.agents/skills/cloud-compute-skill/cloud_compute.py hosts dashboard`。面板从本机算力配置读取 SSH 主机，自动探测主机名、CPU、GPU、CUDA 与速率。
+- 宿主能打开浏览器标签页时，可加 `--no-open` 启动，再打开终端输出的完整地址。保持面板进程运行。只能够连接远端时，给用户电脑上的本地启动命令。
+- 用户明确委托代办接入且提供 SSH 配置时，按授权检查连接。需要时用 `hosts authorize ALIAS` 验证公钥，检查运行环境后用 `hosts add` 接入。见 [接入说明](README.md#接入机器)。
