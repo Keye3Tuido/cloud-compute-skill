@@ -101,7 +101,7 @@ python3 cloud_compute.py hosts dashboard
 
 ### 使用命令行接入
 
-耗时任务通过 `compute_submit` 提交，或在命令行用 `python3 cloud_compute.py run`。`compute_plan` 和 `plan` 用于预览。探测由选路程序按需发起。会话首次评估传 `first_check=true` 或 `--first-check`。首次评估或配置变化时，如果预测不值得连接云端，`notice` 会标明本次未探测。实际探测时复用同次连接的结果，首次评估、配置变化或可用状态变化时返回 `notice`。并行评估生成的提示可通过 `compute_status` 读取，轮询时对同一条消息只转述一次。已授权主机环境未就绪时，云端任务会收到涉及主机和已知缺项的提示，仍可执行的本机任务继续运行。主动查询服务器可用性用 `compute_check` 或 `python3 cloud_compute.py check`。
+耗时任务通过 `compute_submit` 提交，或在命令行用 `python3 cloud_compute.py run`。`compute_plan` 和 `plan` 用于预览。探测由选路程序按需发起。会话首次评估传 `first_check=true` 或 `--first-check`。首次评估或配置变化时，如果预测不值得连接云端，`notice` 会标明本次未探测。实际探测时复用同次连接的结果，首次评估、配置变化或可用状态变化时返回 `notice`。并行评估生成的提示可通过 `compute_status` 读取，轮询时对同一条消息只转述一次。已授权主机环境未就绪时，云端任务会收到涉及主机和已知缺项的提示，仍可执行的本机任务继续运行。`compute_plan` 和 `compute_submit` 同时返回 `issues`，逐台列出被排除的原因、诊断（例如 `python3` 只在非交互 SSH 的 PATH 之外）、找到的备用解释器和建议修复。服务只报告，不自动改动云机环境，是否修复由 AI 决定。主动查询服务器可用性用 `compute_check` 或 `python3 cloud_compute.py check`。
 
 本机需要 Python 3.9+ 和 OpenSSH。已开机的云实例可通过用户已有的 SSH 配置接入。新端点可将平台提供的主机、用户名、端口和身份文件写入 `~/.ssh/config`。首次连接先核对已知主机指纹并确认 SSH 能免交互登录。脚本沿用本机 SSH 密钥、认证代理及已知主机配置。
 

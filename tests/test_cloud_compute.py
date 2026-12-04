@@ -1308,8 +1308,86 @@ class CloudComputeTests(unittest.TestCase):
         with patch('runtime.cloud_compute.probe_hosts', return_value={'machines': machines}):
             _, _, _, report = build_plan(self.root / 'job.json', self.root / 'profile.json', True)
         capacity = {item['host']: item['available_slots'] for item in report['probe']['machines']}
-        self.assertEqual(capacity, {'busy': 0, 'partial': 2, 'memory': 0, 'gpu': 0, 'cpu': 0})
-        self.assertEqual({lane['host'] for route in report['candidates'] for lane in route['lanes']}, {'partial'})
+        # A busy CPU must not hide an idle GPU from a CUDA job.
+        self.assertEqual(capacity, {'busy': 0, 'partial': 2, 'memory': 0, 'gpu': 0, 'cpu': 2})
+        self.assertEqual({lane['host'] for route in report['candidates'] for lane in route['lanes']},
+                         {'partial', 'cpu'})
+
+    def test_cpu_saturation_blocks_cpu_jobs_but_not_gpu_jobs(self):
+        from runtime.cloud_compute import worker_capacity
+
+        machine = {'visible_cpus': 15, 'cpu_utilization_percent': 96.9, 'running_jobs': 0,
+                   'memory_available_bytes': 32 << 30, 'cuda_devices': 1,
+                   'gpus': [{'cuda_device_0': True, 'vram_mib': 24000, 'vram_used_mib': 0, 'utilization_percent': 0}]}
+        resources = {'cpu_cores': 2, 'memory_mib': 1200, 'gpu_memory_mib': 1200, 'gpu_percent': 50}
+        self.assertEqual(worker_capacity(machine, None, {'requires': [], 'resources': resources}),
+                         (0, 'resource_headroom'))
+        # The spare-core estimate still bounds the GPU job's host threads to one.
+        self.assertEqual(worker_capacity(machine, None, {'requires': ['cuda'], 'resources': resources}),
+                         (1, 'available'))
+
+    def test_local_load_average_limits_local_parallelism(self):
+        from runtime.cloud_compute import worker_capacity
+
+        job = {'requires': [], 'resources': {'cpu_cores': 2, 'memory_mib': 1024,
+                                             'gpu_memory_mib': 4096, 'gpu_percent': 50}}
+        idle = {'visible_cpus': 18, 'load_1m': 0, 'memory_available_bytes': 32 << 30}
+        self.assertEqual(worker_capacity(idle, None, job, local=True)[0], 9)
+        # Other sessions already keep 12 of 18 cores busy.
+        busy = {**idle, 'load_1m': 12}
+        self.assertEqual(worker_capacity(busy, None, job, local=True)[0], 3)
+        # A configured local_slots value is kept regardless of the load average.
+        self.assertEqual(worker_capacity({**idle, 'load_1m': 30}, 4, job, local=True)[0], 4)
+
+    def test_shard_resources_count_toward_capacity(self):
+        from runtime.cloud_compute import read_job
+
+        self.job['jobs'][0]['resources'] = {'cpu_cores': 4}
+        self.invocation('plan')
+        _, job = read_job(self.root / 'job.json')
+        self.assertEqual(job['resources']['cpu_cores'], 4)
+        self.assertNotIn('resources', job['jobs'][0])
+
+    def test_python_outside_path_is_reported_not_used(self):
+        conda = self.root / 'conda'
+        self.simulate_ssh('PATH=/usr/bin:/bin; export PATH')
+        from unittest.mock import patch
+        from runtime.cloud_compute import environment_details, probe_hosts, read_profile
+
+        self.invocation('plan')
+        local, hosts, *_ = read_profile(self.root / 'profile.json', True)
+        with patch.dict(os.environ, PATH=f'{self.root}:{os.environ["PATH"]}'), \
+                patch('runtime.cloud_compute.REQUIRE_PYTHON',
+                   f'printf "%s\\n" "{conda}/bin/python3"; exit 127'):
+            machine = probe_hosts(local, hosts, include_local=False)['machines'][0]
+        self.assertFalse(machine['reachable'])
+        self.assertEqual(machine.get('alternate_python'), [f'{conda}/bin/python3'])
+        issue, = environment_details({}, [machine])
+        self.assertTrue(issue['excluded_from_scheduling'])
+        self.assertIn('diagnosis', issue)
+        self.assertIn('suggested_action', issue)
+
+    def test_local_overrun_triggers_switch_to_remote(self):
+        # The manifest declares 1 s, but the local shards really take far longer.
+        self.job.update(restart_safe=True, jobs=[self.shard('a', 1), self.shard('b', 1)])
+        self.profile['local_slots'] = 2
+        # At the declared 1 s the 1.5 s setup loses; once the overrun is seen, the 20x worker wins clearly.
+        self.profile['hosts'][0].update(speedup=20, setup_seconds=1.5, transfer_seconds=.01)
+        # Answer the hardware probe at once, so suite load cannot delay the switch.
+        self.simulate_ssh('case "$command" in *"def local_capacity"*) printf \'%s\\n\' '
+                          '\'{"os": "Linux", "arch": "x86_64", "visible_cpus": 8, '
+                          '"memory_available_bytes": 8589934592}\'; exit 0;; esac\n'
+                          'export TEST_CLOUD=1')
+        with (self.root / 'script.py').open('a') as script:
+            script.write('import os, time\n'
+                         'if "TEST_CLOUD" not in os.environ:\n'
+                         '    time.sleep(10)\n')
+        result, directory = self.run_job('--allow-cloud')
+        summary = json.loads(result.stdout)
+        self.assertEqual({job['host'] for job in summary['jobs']}, {'demo'}, result.stderr[-3000:])
+        self.assertGreater(summary['switch']['local_overrun'], 1)
+        self.assertEqual((directory / 'a/result.txt').read_text(), 'done a')
+        self.assertLess(summary['total_seconds'], 9)
 
     def test_auto_parallelism_accounts_for_current_occupancy_and_job_resources(self):
         from unittest.mock import patch

@@ -181,7 +181,8 @@ def local_capacity():
                 memory = page_size * sum(positive_integer(pages.get(label, '').strip().rstrip('.')) or 0
                                          for label in ('Pages free', 'Pages inactive', 'Pages speculative'))
     return {'os': system, 'arch': platform.machine(), 'visible_cpus': cores, 'cpu_quota': quota,
-            'memory_available_bytes': memory}
+            'memory_available_bytes': memory,
+            'load_1m': os.getloadavg()[0] if hasattr(os, 'getloadavg') else None}
 
 
 def collect(*, capacity_only=False, check_gpu=True):

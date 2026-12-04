@@ -278,6 +278,8 @@ def create_server(workspace, config, allow_cloud, allow_probe=False, read_only=F
                 response['initial_stage_estimated_delivery_seconds'] = plan['initial_stage_estimated_delivery_seconds']
             if 'notice' in plan:
                 response['notice'] = plan['notice']
+            if plan.get('issues'):
+                response['issues'] = plan['issues']
             if plan.get('background_evaluation'):
                 response['background_evaluation'] = True
             command = [sys.executable, str(RUNNER), 'run', str(path), '--output', str(directory / 'artifacts')]
