@@ -61,6 +61,7 @@ ALTERNATE_PYTHONS = ('$HOME/miniconda3/bin/python3', '$HOME/anaconda3/bin/python
 REQUIRE_PYTHON = ('command -v python3 >/dev/null || { for candidate in ' + ' '.join(f'"{path}"' for path in ALTERNATE_PYTHONS)
                   + '; do [ -x "$candidate" ] && printf "%s\\n" "$candidate"; done; exit 127; }')
 GPU_TAGS = {'cuda', 'gpu', 'rocm'}
+GPU_BACKENDS = {'cuda', 'metal'}
 CUDA_ENV = ['CLOUD_COMPUTE_BACKEND=cuda', 'CLOUD_COMPUTE_CUDA_DEVICE=0']
 BACKEND_REPORT = '.cloud-compute-backend'
 DOWNLOAD_PREFIX_MISMATCH = 73
@@ -328,6 +329,11 @@ def read_job(manifest):
     job['requires'] = strings(job.get('requires', []), 'requires')
     if job.get('backend') not in (None, 'auto'):
         raise ValueError('backend must be auto when supplied')
+    gpu_backends = job.get('gpu_backends', ['cuda'])
+    if (not isinstance(gpu_backends, list) or not set(gpu_backends) <= GPU_BACKENDS
+            or len(set(gpu_backends)) != len(gpu_backends)):
+        raise ValueError('gpu_backends must list cuda and/or metal')
+    job['gpu_backends'] = gpu_backends
     if job.get('optimize', 'balanced') not in ('balanced', 'fastest'):
         raise ValueError('optimize must be balanced or fastest')
     if type(job.get('restart_safe', False)) is not bool:
@@ -1808,18 +1814,20 @@ def shard_inputs(shard):
 
 
 def run_shard(host, root, shared, shard, mode, remote, local, results, reservation=None, *,
-              cancel=None, cuda=False, cpu_threads=1):
+              cancel=None, cuda=False, cpu_threads=1, gpu_backend=None):
     name = shard['id']
     prefix = f'{host["ssh"]}/{name}'
     status = {'id': name, 'host': host['ssh'], 'exit_code': None}
     # Libraries such as BLAS otherwise start one thread per core in every parallel shard.
     threads = [f'{variable}={cpu_threads}' for variable in THREAD_LIMIT_VARIABLES]
     environment = ['env', 'PYTHONUNBUFFERED=1', f'CLOUD_COMPUTE_CPU_THREADS={cpu_threads}', *threads,
-                   *(CUDA_ENV if cuda else ['CLOUD_COMPUTE_BACKEND=cpu'])]
+                   *([f'CLOUD_COMPUTE_BACKEND={gpu_backend}'] if gpu_backend else
+                     CUDA_ENV if cuda else ['CLOUD_COMPUTE_BACKEND=cpu'])]
+    expected_backend = gpu_backend or ('cuda' if cuda else 'cpu')
     if shard.get('report_backend'):
         environment.append(f'CLOUD_COMPUTE_BACKEND_REPORT={BACKEND_REPORT}')
-    if cuda:
-        status['backend_requested'] = 'cuda'
+    if cuda or gpu_backend:
+        status['backend_requested'] = expected_backend
     start = time.monotonic()
     stage = 'setup'
     note = None
@@ -1900,7 +1908,7 @@ def run_shard(host, root, shared, shard, mode, remote, local, results, reservati
         elif shard.get('report_backend'):
             with (target / BACKEND_REPORT).open('rb') as handle:
                 backend = handle.read(16).strip()
-            if backend != (b'cuda' if cuda else b'cpu'):
+            if backend != expected_backend.encode():
                 status.update(state='failed', stage='collect', failure_kind='backend_mismatch')
             else:
                 status['backend_reported'] = backend.decode('ascii')
@@ -2046,7 +2054,14 @@ def execute_shards(root, job, selected, results, report, policy, sample_worker, 
     stop_probe, first_dispatched = Event(), Event()
     trial_lock = Lock()
     trial_started, trial_winners, local_failures = {}, {}, {}
-    trial_done = {shard['id']: Event() for shard in job['jobs']} if probe_hosts_for_trial else {}
+    # A declared Metal path races the local CPU lanes on the same machine. It needs no transfer, so it
+    # starts at once; whichever copy of a shard finishes first is kept and the other is canceled.
+    metal_race = bool(job.get('backend') == 'auto' and 'metal' in job.get('gpu_backends', ())
+                      and job.get('restart_safe') and sample_worker is None and selected['mode'] == 'local'
+                      and host_probe.metal_available()
+                      and any(shard.get('backend') != 'cpu' for shard in job['jobs']))
+    trial_done = ({shard['id']: Event() for shard in job['jobs']}
+                  if probe_hosts_for_trial or metal_race else {})
     remote_failures = []
     switch = {}
 
@@ -2182,6 +2197,21 @@ def execute_shards(root, job, selected, results, report, policy, sample_worker, 
             measurements.append(worker)
             worker.start()
         return template, state
+
+    def race_local_gpu():
+        with trial_lock:
+            # Start from the end of the queue, where local CPU lanes arrive last.
+            order = [shard for shard in reversed(job['jobs'])
+                     if shard['id'] not in trial_winners and shard.get('backend') != 'cpu']
+        if not order:
+            return
+        lane = {'host': {**local, 'slots': 1}, 'jobs': order, 'backend': 'metal'}
+        route = {'mode': 'local', 'transfer': 'none', 'dispatch': 'fixed', 'estimated_seconds': 0,
+                 'estimated_cost': 0, 'within_timeouts': True, 'lanes': [lane]}
+        try:
+            execute_round({**job, 'jobs': order}, route, trial=True, speculative=True)
+        except EXECUTION_ERRORS as error:
+            log(f'Local Metal race ended: {type(error).__name__}')
 
     def assess_trial():
         try:
@@ -2409,7 +2439,11 @@ def execute_shards(root, job, selected, results, report, policy, sample_worker, 
                         status = run_shard(host, root, batch['shared'], shard, route['transfer'],
                                            remote, local, staging, lane.get('reservation'),
                                            cuda='cuda' in batch['requires'] and shard.get('backend') != 'cpu',
-                                           cpu_threads=max(1, int(batch['resources']['cpu_cores'])), **options)
+                                           cpu_threads=max(1, int(batch['resources']['cpu_cores'])),
+                                           gpu_backend=lane.get('backend'), **options)
+                        if lane.get('backend') and status['state'] not in ('succeeded', 'canceled'):
+                            log(f'[{name}/{shard["id"]}] {lane["backend"]} attempt failed; stopping that lane')
+                            break
                         if rolling:
                             dispatcher.observe(index, shard, status)
                         if trial:
@@ -2445,10 +2479,12 @@ def execute_shards(root, job, selected, results, report, policy, sample_worker, 
     remaining_hosts = hosts
     statuses, replans = {}, []
     batch, route = job, selected
-    if probe_hosts_for_trial:
+    if probe_hosts_for_trial or metal_race:
         with ExitStack() as race_reservations:
-            assessment = Thread(target=assess_trial)
-            assessment.start()
+            racers = [Thread(target=target) for target, wanted in
+                      ((assess_trial, probe_hosts_for_trial), (race_local_gpu, metal_race)) if wanted]
+            for racer in racers:
+                racer.start()
             try:
                 outcomes, _ = execute_round(batch, route, trial=True)
             except BaseException:
@@ -2460,7 +2496,8 @@ def execute_shards(root, job, selected, results, report, policy, sample_worker, 
                 first_dispatched.set()
                 if not local_failures:
                     stop_probe.set()
-                assessment.join()
+                for racer in racers:
+                    racer.join()
         statuses.update(trial_winners)
         statuses.update((name, save_status(status)) for name, status in local_failures.items() if name not in statuses)
         if switch:
@@ -2546,8 +2583,12 @@ def execute_shards(root, job, selected, results, report, policy, sample_worker, 
                 'cuda_local_reference_provisional', 'backend_comparison', 'cuda_measurement'):
         if key in report:
             summary[key] = report[key]
-    if summary.get('backend') == 'cpu' and any(item.get('backend_reported') == 'cuda' for item in finished):
+    gpu_reported = {item.get('backend_reported') for item in finished} & GPU_BACKENDS
+    if summary.get('backend') == 'cpu' and gpu_reported:
         summary['backend'] = 'mixed'
+    if metal_race:
+        summary['local_gpu'] = {'backend': 'metal',
+                                'won': sorted(item['id'] for item in finished if item.get('backend_reported') == 'metal')}
     summary['remaining_estimated_budget'] = budget
     return summary
 
@@ -2862,7 +2903,8 @@ def plan_stage(job, config, allow_cloud, sample_worker, check_hosts, policy, res
                                 hold, first_check, start, planning, observation, cpu_job=cpu_job)
 
     automatic_cuda = [shard for shard in job['jobs'] if shard.get('backend') != 'cpu']
-    if job.get('backend') == 'auto' and 'cuda' not in job['requires'] and sample_worker is None and automatic_cuda:
+    if (job.get('backend') == 'auto' and 'cuda' in job['gpu_backends'] and 'cuda' not in job['requires']
+            and sample_worker is None and automatic_cuda):
         # See which authorized workers can run this known CUDA-capable script. A probe
         # for CPU timings must not screen out a machine's CUDA implementation.
         shards = [{**shard, 'local_seconds': shard.get('cuda_local_seconds', shard['local_seconds']),

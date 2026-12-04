@@ -1600,6 +1600,43 @@ class CloudComputeTests(unittest.TestCase):
         self.assertGreaterEqual(len(cuda), 2)
         self.assertLess(summary['total_seconds'], 14)
 
+    def test_gpu_backends_must_name_known_backends(self):
+        self.job.update(backend='auto', gpu_backends=['opencl'])
+        result = self.cli('plan')
+        self.assertEqual(result.returncode, 2)
+        self.assertIn('gpu_backends', result.stderr)
+
+    def metal_job(self, metal_code, cpu_seconds=6):
+        self.job.update(backend='auto', gpu_backends=['metal'], restart_safe=True,
+                        jobs=[self.shard(name, 6) for name in 'abcd'])
+        self.profile['local_slots'] = 1
+        with (self.root / 'script.py').open('a') as script:
+            script.write('import os, time\n'
+                         'if os.environ.get("CLOUD_COMPUTE_BACKEND") == "metal":\n'
+                         f'    {metal_code}\n'
+                         'else:\n'
+                         f'    time.sleep({cpu_seconds})\n'
+                         'if os.environ.get("CLOUD_COMPUTE_BACKEND_REPORT"):\n'
+                         '    Path(os.environ["CLOUD_COMPUTE_BACKEND_REPORT"]).write_text(os.environ["CLOUD_COMPUTE_BACKEND"])\n')
+        result, _ = self.run_job()
+        return result, json.loads(result.stdout)
+
+    @unittest.skipUnless(sys.platform == 'darwin' and os.uname().machine == 'arm64', 'needs Apple silicon')
+    def test_local_metal_lane_races_local_cpu(self):
+        result, summary = self.metal_job('pass')
+        backends = [job.get('backend_reported') for job in summary['jobs']]
+        self.assertGreaterEqual(backends.count('metal'), 3, result.stderr[-3000:])
+        self.assertEqual(summary['backend'], 'mixed')
+        self.assertEqual(sorted(job['state'] for job in summary['jobs']), ['succeeded'] * 4)
+        self.assertLess(summary['total_seconds'], 12)  # CPU alone takes 24 s.
+
+    @unittest.skipUnless(sys.platform == 'darwin' and os.uname().machine == 'arm64', 'needs Apple silicon')
+    def test_failing_metal_path_leaves_cpu_results(self):
+        result, summary = self.metal_job('raise SystemExit(3)', cpu_seconds=1)
+        self.assertEqual([job.get('backend_reported') for job in summary['jobs']], ['cpu'] * 4)
+        self.assertEqual(summary['local_gpu']['won'], [])
+        self.assertEqual(result.stderr.count('metal attempt failed'), 1)
+
     def test_local_overrun_triggers_switch_to_remote(self):
         # The manifest declares 1 s, but the local shards really take far longer.
         self.job.update(restart_safe=True, jobs=[self.shard('a', 1), self.shard('b', 1)])

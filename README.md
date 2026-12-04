@@ -204,7 +204,11 @@ python3 ./cloud_compute.py run job.json --allow-cloud
 
 可并行的耗时计算应支持多核 CPU。主要计算适合 GPU 时，同时交付 CUDA 实现。选择 `"backend": "auto"` 后，MCP 会探测实际可用设备，按显存、资源和权限筛选路线，再比较 CUDA 和 CPU 的预计交付时间。无可行 CUDA 路线时继续使用 CPU。
 
-清单没有云端 CUDA 实测估时、且声明了 `"restart_safe": true` 时，服务不等测速：本机任务立即启动，同时在每块未测过的 GPU 上各运行一个真实的待处理分片。每块 GPU 测完就用它的耗时估算其余分片，不等其他 GPU。测完后每 0.5 秒重新比较一次：本机剩余时间计入已执行时间，只有速度经过实测的 GPU 路线才能替换本机。实测路线更快时，未完成的分片同时在 GPU 上运行，先完成的结果生效，另一份取消；本机全部完成时评估停止。测速和切换不受 `budget` 限制。测速中的分片不会再派到第二块 GPU。GPU 暂时被其他任务占满时继续等待，空闲后再切换；测速成功过的 GPU 全部停用或都没测出速度时，退回按本机超时复查的流程。结果中的 `cuda_measurement` 记录参与测速的主机和每秒本机耗时对应的 GPU 耗时，`switch.backend` 记录切换后的后端，路线含 CUDA 分片时 `backend` 为 `mixed`。CUDA 探测结果写入 `cuda_hosts`，可用性通知只报告登记和连接状态。
+清单没有云端 CUDA 实测估时、且声明了 `"restart_safe": true` 时，服务不等测速：本机任务立即启动，同时在每块未测过的 GPU 上各运行一个真实的待处理分片。每块 GPU 测完就用它的耗时估算其余分片，不等其他 GPU。测完后每 0.5 秒重新比较一次：本机剩余时间计入已执行时间，只有速度经过实测的 GPU 路线才能替换本机。实测路线更快时，未完成的分片同时在 GPU 上运行，先完成的结果生效，另一份取消；本机全部完成时评估停止。测速和切换不受 `budget` 限制。测速中的分片不会再派到第二块 GPU。GPU 暂时被其他任务占满时继续等待，空闲后再切换；测速成功过的 GPU 全部停用或都没测出速度时，退回按本机超时复查的流程。
+
+本机是 Apple 芯片 Mac、清单在 `gpu_backends` 中列出 `metal` 并声明 `"restart_safe": true` 时，服务在本机 CPU 分片启动的同时，用一条 Metal 通道从队尾依次运行同样的分片，传入 `CLOUD_COMPUTE_BACKEND=metal`。本机 GPU 无需传输，不经测速估算，直接与 CPU 竞速：每个分片先完成的结果生效，另一份取消。Metal 尝试失败一次后该通道停止，CPU 结果照常交付。结果中的 `local_gpu.won` 列出由 Metal 完成的分片，`backend` 为 `mixed`。`gpu_backends` 默认为 `["cuda"]`，未列出 `cuda` 时不会规划云端 CUDA 路线。只在初始路线为本机时启用 Metal 竞速。
+
+结果中的 `cuda_measurement` 记录参与测速的主机和每秒本机耗时对应的 GPU 耗时，`switch.backend` 记录切换后的后端，路线含 CUDA 分片时 `backend` 为 `mixed`。CUDA 探测结果写入 `cuda_hosts`，可用性通知只报告登记和连接状态。
 
 脚本按 `CLOUD_COMPUTE_BACKEND` 选择实现。CPU 路径用 `CLOUD_COMPUTE_CPU_THREADS` 设置线程池或进程池的上限，并在清单的 `resources.cpu_cores` 声明每片核数。CUDA 路径读取 `CLOUD_COMPUTE_CUDA_DEVICE` 选择当前进程可见的设备，运行实际计算并核对结果。成功后将 `cpu` 或 `cuda` 写到 `CLOUD_COMPUTE_BACKEND_REPORT` 指定的文件。执行器检查报告与调度一致。用同一输入比较两个后端的产物。仅支持 CUDA 的现有脚本仍可声明 `"requires": ["cuda"]`。
 

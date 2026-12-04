@@ -161,6 +161,11 @@ def linux_memory(memory_limits):
     return total, available
 
 
+def metal_available():
+    """Apple silicon Macs always have a Metal GPU; scripts select it with CLOUD_COMPUTE_BACKEND=metal."""
+    return platform.system() == 'Darwin' and platform.machine() == 'arm64'
+
+
 def local_capacity():
     """Estimate local CPU and memory capacity without the full device inspection."""
     cores = getattr(os, 'process_cpu_count', os.cpu_count)()
@@ -254,6 +259,7 @@ def collect(*, capacity_only=False, check_gpu=True):
                             'vram_used_mib': int(used) >> 20 if used.isdigit() else None,
                             'utilization_percent': int(busy) if busy.isdigit() else None})
     return {**({'cuda_devices': cuda_devices} if check_gpu and cuda_devices is not None else {}),
+            'metal_devices': 1 if metal_available() else 0,
             'os': system, 'arch': platform.machine(), 'cpu': cpu, 'logical_cpus': logical,
             'visible_cpus': visible, 'cpu_quota': quota, 'cpu_utilization_percent': cpu_usage,
             'memory_bytes': memory, 'memory_limit_bytes': memory_limit,
