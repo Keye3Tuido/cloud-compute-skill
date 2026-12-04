@@ -2294,6 +2294,7 @@ def execute_shards(root, job, selected, results, report, policy, sample_worker, 
                                      if still_enabled(host['ssh']) and calibrated_for(host, pending)]
                         alternative = plan(batch, selected['lanes'][0]['host'], available, budget, saving, dynamic)[0]
                         gpu_waiting = False
+                        proven = False
                         if cuda_job is not None:
                             # Measured GPU times are real, so they are not scaled by the local overrun.
                             by_id = {shard['id']: shard for shard in cuda_job['jobs']}
@@ -2315,6 +2316,18 @@ def execute_shards(root, job, selected, results, report, policy, sample_worker, 
                             # cannot use up the single switch.
                             if gpu_route:
                                 alternative, batch = gpu_route, gpu_batch
+                                # Declared local times are often too low. A local shard still running
+                                # after longer than a measured GPU needs for a whole shard is direct
+                                # evidence the GPU is faster. Local copies keep running, so racing them
+                                # cannot delay the result.
+                                names = {lane['host']['ssh'] for lane in gpu_route['lanes']} - {'local'}
+                                gpu_shard = max((item['worker_seconds'][name] for item in gpu_batch['jobs']
+                                                 for name in names if name in item['worker_seconds']), default=None)
+                                running = [now - began for name, began in trial_started.items()
+                                           if name not in trial_winners and not trial_done[name].is_set()]
+                                # Wait until every GPU has reported, so the switch spreads work over all of them.
+                                proven = bool(gpu_shard is not None and running and max(running) > gpu_shard
+                                              and measuring['running'] == 0)
                             else:
                                 alternative = {**alternative, 'mode': 'local'}
                                 # Without a usable measured GPU: wait while measurements still run,
@@ -2323,7 +2336,8 @@ def execute_shards(root, job, selected, results, report, policy, sample_worker, 
                                 # re-deciding; fall back only when no GPU measured successfully.
                                 gpu_waiting = (not gpu_hosts and measuring['running'] == 0
                                                and not any(still_enabled(name) for name in measuring['rates']))
-                        if alternative['mode'] != 'local' and alternative['estimated_seconds'] < remaining * (1 - saving):
+                        if alternative['mode'] != 'local' and (
+                                proven or alternative['estimated_seconds'] < remaining * (1 - saving)):
                             lanes = [lane for lane in alternative['lanes'] if lane['host']['ssh'] != 'local']
                             mode = 'remote' if len({lane['host']['ssh'] for lane in lanes}) == 1 else 'split'
                             speculative = {**alternative, 'lanes': lanes, 'mode': mode,
@@ -2332,7 +2346,8 @@ def execute_shards(root, job, selected, results, report, policy, sample_worker, 
                             speculative_batch = {**batch, 'jobs': [shard for lane in lanes for shard in lane['jobs']]}
                             reserve(speculative, race_reservations)
                             switch.update(selected=public(speculative), local_remaining_seconds=round(remaining, 3),
-                                          backend='cuda' if 'cuda' in batch['requires'] else 'cpu')
+                                          backend='cuda' if 'cuda' in batch['requires'] else 'cpu',
+                                          reason='measured_faster' if proven else 'estimate')
                             if scale > 1:
                                 switch['local_overrun'] = round(scale, 3)
                             break
