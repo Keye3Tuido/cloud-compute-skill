@@ -5,6 +5,7 @@ entry: "cloud_compute.py"
 files:
   - name: "cloud_compute.py"
     purpose: "校验任务依赖，比较本机与云端交付时间，预留容量并分阶段执行"
+    details: "通过 SSH 续传归档，持久记录已启动的云端分片，恢复时按退出记录取回结果。"
     core: true
   - name: "host_admin.py"
     purpose: "发现 SSH 别名，探测环境，执行准备配方并登记主机"
@@ -18,6 +19,7 @@ files:
     purpose: "采集本机和远端进程可见的硬件、负载与配额"
   - name: "mcp_server.py"
     purpose: "提供计划、主机管理、可恢复的后台提交和结果查询"
+    details: "提交和结果恢复沿用同一任务 ID、运行锁和产物记录。"
     depends_on:
       - target: "runtime/cloud_compute.py"
         reason: "复用主机探测、计划和执行策略"

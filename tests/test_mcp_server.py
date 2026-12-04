@@ -1,17 +1,20 @@
 import asyncio
 from contextlib import asynccontextmanager
+import fcntl
 import importlib.util
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 if importlib.util.find_spec('mcp'):
     from mcp import ClientSession, StdioServerParameters
     from mcp.client.stdio import stdio_client
-    from runtime.mcp_server import create_server
+    from runtime.mcp_server import SUPERVISOR, create_server
 else:
     raise unittest.SkipTest('Install requirements-mcp.txt to run MCP tests')
 
@@ -186,6 +189,146 @@ class McpTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn('request_id_conflict', conflict.content[0].text)
         runs = self.workspace / '.cloud-compute-results/mcp' / request['request_id'] / 'artifacts'
         self.assertEqual(len(list(runs.glob('run-*'))), 1)
+
+    def recovery_fixture(self):
+        job_id = 'a' * 32
+        directory = self.workspace / '.cloud-compute-results' / 'mcp' / job_id
+        artifacts = directory / 'artifacts' / 'run-fixture'
+        (artifacts / '.status').mkdir(parents=True)
+        (directory / 'run.lock').touch()
+        return job_id, directory, artifacts
+
+    async def test_compute_status_uses_published_summary_if_exit_receipt_was_lost(self):
+        job_id, directory, artifacts = self.recovery_fixture()
+        result = {'id': 'one', 'state': 'succeeded', 'exit_code': 0}
+        (artifacts / '.status' / 'one.json').write_text(json.dumps(result))
+        summary = {'jobs': [result], 'task_structure': {'stages': [['one']]}}
+        (artifacts / 'summary.json').write_text(json.dumps(summary))
+        async with self.connect('--allow-cloud') as session:
+            status = await self.call(session, 'compute_status', job_id=job_id)
+            self.assertEqual((status['state'], status['exit_code']), ('succeeded', 0))
+            self.assertEqual(json.loads(Path(status['report']).read_text()), summary)
+            recovered = await self.call(session, 'compute_recover', job_id=job_id)
+            self.assertEqual(recovered['state'], 'succeeded')
+            # An earlier failed attempt's receipt can still exist when the new report was published.
+            (directory / 'exit_code').write_text('1')
+            status = await self.call(session, 'compute_status', job_id=job_id)
+            self.assertEqual((status['state'], status['exit_code']), ('succeeded', 0))
+
+    async def test_failed_recovery_launch_keeps_prior_report_and_receipt(self):
+        job_id, directory, artifacts = self.recovery_fixture()
+        (artifacts / '.recovery').mkdir()
+        (artifacts / '.recovery' / 'one.json').write_text('{}')
+        (directory / 'exit_code').write_text('1')
+        report = directory / 'report.json'
+        previous = {'jobs': [{'id': 'one', 'state': 'result_unavailable'}]}
+        report.write_text(json.dumps(previous))
+        server = create_server(self.workspace, self.profile, allow_cloud=True)
+        with patch('runtime.mcp_server.subprocess.Popen', side_effect=OSError('injected launch failure')):
+            with self.assertRaisesRegex(Exception, 'recovery_start_failed'):
+                await server.call_tool('compute_recover', {'job_id': job_id})
+        status = (await server.call_tool('compute_status', {'job_id': job_id})).structured_content
+        self.assertEqual((status['state'], status['exit_code']), ('failed', 1))
+        self.assertEqual(json.loads(Path(status['report']).read_text()), previous)
+        # A worker that starts and writes invalid output also cannot replace the previous report.
+        broken = self.workspace / 'broken.py'
+        broken.write_text('print("incomplete report")\nraise SystemExit(2)\n')
+        with patch('runtime.mcp_server.RUNNER', broken):
+            await server.call_tool('compute_recover', {'job_id': job_id})
+        for _ in range(100):
+            status = (await server.call_tool('compute_status', {'job_id': job_id})).structured_content
+            if status['state'] != 'running':
+                break
+            await asyncio.sleep(.05)
+        self.assertEqual((status['state'], status['exit_code']), ('failed', 1))
+        self.assertEqual(json.loads(Path(status['report']).read_text()), previous)
+
+    async def test_runner_keeps_job_running_after_supervisor_is_killed(self):
+        job_id, directory, artifacts = self.recovery_fixture()
+        ready = directory / 'runner-started'
+        proceed = directory / 'runner-proceed'
+        code = ('from pathlib import Path\nimport sys, time\n'
+                'ready, proceed, report = map(Path, sys.argv[1:])\nready.touch()\n'
+                'deadline = time.monotonic() + 10\n'
+                'while not proceed.exists():\n'
+                '    if time.monotonic() >= deadline: raise SystemExit(2)\n'
+                '    time.sleep(.02)\n'
+                'pending = report.with_suffix(".tmp")\n'
+                'pending.write_text(\'{"jobs": [{"id": "one", "state": "succeeded"}]}\')\n'
+                'pending.replace(report)\n')
+        with (directory / 'run.lock').open('rb') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            supervisor = subprocess.Popen([sys.executable, '-c', SUPERVISOR, str(directory / 'exit_code'),
+                '-1', str(lock.fileno()), sys.executable, '-c', code, str(ready), str(proceed),
+                str(artifacts / 'summary.json')], pass_fds=(lock.fileno(),))
+        with supervisor:
+            try:
+                for _ in range(100):
+                    if ready.exists():
+                        break
+                    await asyncio.sleep(.02)
+                self.assertTrue(ready.exists())
+                supervisor.kill()
+                supervisor.wait(timeout=2)
+                async with self.connect('--allow-cloud') as session:
+                    running = await self.call(session, 'compute_status', job_id=job_id)
+                    self.assertEqual(running['state'], 'running')
+                    self.assertEqual((await self.call(session, 'compute_recover', job_id=job_id))['state'], 'running')
+                    proceed.touch()
+                    for _ in range(100):
+                        done = await self.call(session, 'compute_status', job_id=job_id)
+                        if done['state'] != 'running':
+                            break
+                        await asyncio.sleep(.02)
+                    self.assertEqual((done['state'], done['exit_code']), ('succeeded', 0))
+                    self.assertFalse((directory / 'exit_code').exists())
+            finally:
+                proceed.touch()
+
+    async def test_compute_recover_resumes_failed_download_without_resubmission(self):
+        payload = os.urandom(384 * 1024)
+        (self.workspace / 'payload').write_bytes(payload)
+        runs = self.workspace / 'executions'
+        restored = self.workspace / 'restored'
+        cut = self.workspace / 'download-cut'
+        self.ssh.write_text('#!/bin/sh\nfor arg do command=$arg; done\n'
+            'case "$command" in *"Missing or unsafe output"*)\n'
+            f'  if [ ! -f "{restored}" ]; then\n'
+            f'    if [ ! -f "{cut}" ]; then touch "{cut}";\n'
+            '      /bin/sh -c "$command" 2>/dev/null | head -c 180000; fi; exit 255; fi;;\n'
+            'esac\nexec /bin/sh -c "$command"\n')
+        manifest = json.loads(self.manifest.read_text())
+        shard = manifest['jobs'][1]
+        shard.update(inputs=['payload'], output_mb=.4, argv=['python3', '-c',
+            'from pathlib import Path\n'
+            f'with Path({str(runs)!r}).open("a") as log: log.write("once\\n")\n'
+            'Path("out.txt").write_bytes(Path("payload").read_bytes())\n'])
+        self.manifest.write_text(json.dumps(manifest))
+
+        async def finish(session, job_id):
+            for _ in range(150):
+                last = await self.call(session, 'compute_status', job_id=job_id)
+                if last['state'] != 'running':
+                    return last
+                await asyncio.sleep(.05)
+            self.fail('Job did not finish')
+
+        async with self.connect('--allow-cloud') as session:
+            submitted = await self.call(session, 'compute_submit', manifest='job.json', jobs=['two'], use_cloud=True)
+            job_id = submitted['job_id']
+            status = await finish(session, job_id)
+            self.assertEqual(status['jobs'][0]['state'], 'result_unavailable')
+            self.assertEqual(status['recoverable_shards'], ['two'])
+        restored.touch()
+        async with self.connect('--allow-cloud') as session:
+            resumed = await self.call(session, 'compute_recover', job_id=job_id)
+            self.assertEqual(resumed['job_id'], job_id)
+            status = await finish(session, job_id)
+            self.assertEqual(status['state'], 'succeeded', status)
+            self.assertEqual(Path(status['jobs'][0]['outputs'], 'out.txt').read_bytes(), payload)
+            logs = await self.call(session, 'compute_logs', job_id=job_id, max_bytes=65536)
+            self.assertGreaterEqual(logs['text'].count('Resuming download at byte 180000'), 2)
+            self.assertEqual(runs.read_text(), 'once\n')
 
     async def test_short_plan_and_submit_do_not_probe_ssh(self):
         called = self.workspace / 'ssh-called'

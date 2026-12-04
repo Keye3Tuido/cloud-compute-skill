@@ -23,32 +23,37 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 
 if __package__:
-    from .cloud_compute import build_plan, check_availability, cuda_hosts, default_profile, probe_hosts, read_profile
+    from .cloud_compute import (build_plan, check_availability, cuda_hosts, default_profile, probe_hosts, read_profile,
+                                recovery_files, summary_exit_code)
     from . import host_admin
 else:
-    from cloud_compute import build_plan, check_availability, cuda_hosts, default_profile, probe_hosts, read_profile
+    from cloud_compute import (build_plan, check_availability, cuda_hosts, default_profile, probe_hosts, read_profile,
+                               recovery_files, summary_exit_code)
     import host_admin
 
 
 RUNNER = Path(__file__).with_name('cloud_compute.py').resolve()
 JOB_ID = re.compile(r'[0-9a-f]{32}\Z')
 
-# The supervisor holds the run lock and writes the exit code even after a client disconnects.
+# Both processes hold the run lock so the runner can finish if the supervisor is interrupted.
 SUPERVISOR = '''
 from pathlib import Path
 import os, subprocess, sys
 observation_fd = int(sys.argv[2])
+lock_fd = int(sys.argv[3])
 env = os.environ.copy()
-fds = ()
+fds = (lock_fd,)
 if observation_fd >= 0:
     env['CLOUD_COMPUTE_OBSERVATION_FD'] = str(observation_fd)
-    fds = (observation_fd,)
+    fds += (observation_fd,)
 try:
-    code = subprocess.call(sys.argv[3:], env=env, pass_fds=fds)
+    code = subprocess.call(sys.argv[4:], env=env, pass_fds=fds)
 except OSError as error:
     print(error, file=sys.stderr)
     code = 2
 status = Path(sys.argv[1])
+if code not in (0, 1) and status.exists():
+    sys.exit(0)
 pending = status.with_suffix('.tmp')
 pending.write_text(str(code))
 pending.replace(status)
@@ -114,23 +119,41 @@ def create_server(workspace, config, allow_cloud, allow_probe=False, read_only=F
             raise ToolError('job_not_found: Check the job ID and the workspace returned by compute_probe.')
         return directory
 
-    def state(directory):
-        def finished():
-            exit_file = directory / 'exit_code'
-            if exit_file.is_file():
-                code = int(exit_file.read_text())
-                return ('succeeded' if code == 0 else 'failed'), code
-            return None
+    def run_artifacts(directory):
+        artifact = next((directory / 'artifacts').glob('run-*'), None)
+        return workspace_path(artifact) if artifact else None
 
-        result = finished()
-        if result is not None:
-            return result
+    def state(directory):
         with (directory / 'run.lock').open('rb') as lock:
             try:
                 fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
             except BlockingIOError:
-                return 'running', None
-            return finished() or ('interrupted', None)
+                return 'running', None, None, {}
+            # The report is published by the runner before the supervisor records its exit code.
+            artifacts = run_artifacts(directory)
+            if artifacts is not None:
+                report = workspace_path(artifacts / 'summary.json')
+                try:
+                    summary = json.loads(report.read_text())
+                    code = summary_exit_code(summary)
+                except (FileNotFoundError, ValueError, KeyError, TypeError):
+                    pass
+                else:
+                    return ('failed' if code else 'succeeded'), code, report, summary
+            try:
+                code = int((directory / 'exit_code').read_text())
+            except FileNotFoundError:
+                return 'interrupted', None, None, {}
+            report = directory / 'report.json'
+            summary = {}
+            if code in (0, 1):
+                try:
+                    summary = json.loads(report.read_text())
+                except (FileNotFoundError, ValueError):
+                    report = None
+            else:
+                report = None
+            return ('failed' if code else 'succeeded'), code, report, summary
 
     @server.tool(annotations=read_hint, structured_output=True)
     def compute_probe(include_remote: bool = False) -> dict[str, Any]:
@@ -287,7 +310,8 @@ def create_server(workspace, config, allow_cloud, allow_probe=False, read_only=F
                 pending.replace(record)
                 try:
                     child = subprocess.Popen(
-                        [sys.executable, '-c', SUPERVISOR, str(directory / 'exit_code'), str(observation_fd), *command],
+                        [sys.executable, '-c', SUPERVISOR, str(directory / 'exit_code'), str(observation_fd),
+                         str(lock.fileno()), *command],
                         cwd=workspace, stdin=subprocess.DEVNULL, stdout=report, stderr=logs,
                         pass_fds=tuple(fds), start_new_session=True,
                     )
@@ -303,32 +327,61 @@ def create_server(workspace, config, allow_cloud, allow_probe=False, read_only=F
     if not read_only:
         server.tool(structured_output=True)(compute_submit)
 
+    def compute_recover(job_id: str) -> dict[str, Any]:
+        """Resume collection of an existing cloud run after reconnecting, without executing compute commands."""
+        directory = run_path(job_id)
+        with (directory / 'submit.lock').open('ab') as submission:
+            fcntl.flock(submission, fcntl.LOCK_EX)
+            current = state(directory)[0]
+            if current in ('running', 'succeeded'):
+                return {'job_id': job_id, 'state': current}
+            artifacts = run_artifacts(directory)
+            if artifacts is None or not recovery_files(artifacts):
+                raise ToolError('nothing_to_recover: This run has no retained cloud transfer or execution receipt.')
+            command = [sys.executable, str(RUNNER), 'recover', str(artifacts), '--allow-cloud']
+            if config is not None:
+                command += ['--config', str(config)]
+            exit_file = directory / 'exit_code'
+            with ((directory / 'run.lock').open('rb') as lock,
+                  (directory / 'logs.txt').open('ab') as logs):
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                try:
+                    child = subprocess.Popen([sys.executable, '-c', SUPERVISOR, str(exit_file), '-1',
+                        str(lock.fileno()), *command], cwd=workspace, stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL, stderr=logs,
+                        pass_fds=(lock.fileno(),), start_new_session=True)
+                except OSError as error:
+                    raise ToolError(f'recovery_start_failed: Check job {job_id} with compute_status.') from error
+            Thread(target=child.wait, daemon=True).start()
+        return {'job_id': job_id, 'state': 'running'}
+
+    if allow_cloud and not read_only:
+        server.tool(structured_output=True)(compute_recover)
+
     @server.tool(annotations=read_hint, structured_output=True)
     def compute_status(job_id: str) -> dict[str, Any]:
         """Return run state, completed shards, artifact paths and any background availability notice."""
         directory = run_path(job_id)
-        current, exit_code = state(directory)
-        artifacts = next((directory / 'artifacts').glob('run-*'), None)
+        current, exit_code, report, summary = state(directory)
+        artifacts = run_artifacts(directory)
         finished_jobs = []
         if artifacts is not None:
             finished_jobs = [json.loads(path.read_text()) for path in sorted((artifacts / '.status').glob('*.json'))]
-        report = directory / 'report.json'
         response = {'job_id': job_id, 'state': current, 'exit_code': exit_code,
                     'jobs': finished_jobs, 'directory': str(artifacts) if artifacts else None,
-                    'report': str(report) if exit_code in (0, 1) else None}
+                    'report': str(report) if report else None}
         if artifacts is not None:
+            if current in ('failed', 'interrupted'):
+                recoverable = [path.stem for path in recovery_files(artifacts)]
+                if recoverable:
+                    response['recoverable_shards'] = recoverable
             try:
                 response['notice'] = (artifacts / '.notice').read_text(encoding='utf-8')
             except FileNotFoundError:
                 pass
-        if response['report'] is not None:
-            try:
-                results = json.loads(report.read_text())
-                for key in ('task_structure', 'cuda_hosts'):
-                    if key in results:
-                        response[key] = results[key]
-            except (FileNotFoundError, json.JSONDecodeError):
-                pass
+        for key in ('task_structure', 'cuda_hosts'):
+            if key in summary:
+                response[key] = summary[key]
         return response
 
     @server.tool(annotations=read_hint, structured_output=True)
@@ -337,7 +390,7 @@ def create_server(workspace, config, allow_cloud, allow_probe=False, read_only=F
         if offset < 0 or not 1 <= max_bytes <= 65536:
             raise ToolError('Use a nonnegative byte offset and max_bytes between 1 and 65536')
         directory = run_path(job_id)
-        current, _ = state(directory)
+        current = state(directory)[0]
         with (directory / 'logs.txt').open('rb') as logs:
             size = logs.seek(0, 2)
             logs.seek(min(offset, size))

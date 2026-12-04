@@ -48,6 +48,7 @@ CALIBRATION_MAX_SECONDS = 10
 GPU_TAGS = {'cuda', 'gpu', 'rocm'}
 CUDA_ENV = ['CLOUD_COMPUTE_BACKEND=cuda', 'CLOUD_COMPUTE_CUDA_DEVICE=0']
 BACKEND_REPORT = '.cloud-compute-backend'
+DOWNLOAD_PREFIX_MISMATCH = 73
 
 # The worker times out the command even if the client loses its connection.
 WORKER = '''
@@ -104,13 +105,124 @@ print(time.monotonic() - started)
 """
 
 PACK_OUTPUT = '''
-import json, pathlib, sys, tarfile
-with tarfile.open(fileobj=sys.stdout.buffer, mode='w|') as archive:
+# CLOUD_COMPUTE_PACK_OUTPUT
+import hashlib, json, pathlib, sys, tarfile
+
+class Output:
+    remaining = int(sys.argv[2])
+    digest = hashlib.sha256()
+    rejected = False
+
+    def write(self, data):
+        if self.rejected:
+            return len(data)
+        skip = min(self.remaining, len(data))
+        if skip:
+            self.digest.update(data[:skip])
+            self.remaining -= skip
+            if not self.remaining and self.digest.hexdigest() != sys.argv[3]:
+                self.rejected = True
+                print('Remote output changed during transfer', file=sys.stderr)
+                sys.exit(int(sys.argv[4]))
+        sys.stdout.buffer.write(data[skip:])
+        return len(data)
+
+output = Output()
+with tarfile.open(fileobj=output, mode='w|') as archive:
     for name in json.loads(sys.argv[1]):
         path = pathlib.Path(name)
         if not path.is_file() or any(p.is_symlink() for p in [path, *path.parents]):
             sys.exit('Missing or unsafe output: ' + name)
         archive.add(path, arcname=name, recursive=False)
+if output.remaining:
+    print('Remote output is shorter than the confirmed prefix', file=sys.stderr)
+    sys.exit(int(sys.argv[4]))
+'''
+
+RECEIVE_UPLOAD = '''
+# CLOUD_COMPUTE_RESUMABLE_UPLOAD
+import fcntl, hashlib, pathlib, shutil, subprocess, sys
+
+name, action, length, digest, extract = sys.argv[1:]
+archive = pathlib.Path(name + '.part')
+done = pathlib.Path(name + '.done')
+with open(name + '.lock', 'ab') as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    if action == 'size':
+        print(int(length) if done.exists() else (archive.stat().st_size if archive.exists() else 0))
+    elif not done.exists():
+        with archive.open('a+b') as data:
+            if data.tell() != int(action):
+                sys.exit('Upload prefix has an unexpected length')
+            shutil.copyfileobj(sys.stdin.buffer, data, length=1024 * 1024)
+            if data.tell() != int(length):
+                sys.exit('Incomplete upload')
+            data.seek(0)
+            checksum = hashlib.sha256()
+            for block in iter(lambda: data.read(1024 * 1024), b''):
+                checksum.update(block)
+            if checksum.hexdigest() != digest:
+                sys.exit('Upload checksum mismatch')
+            data.seek(0)
+            subprocess.run(['sh', '-c', extract], stdin=data, check=True)
+        done.touch()
+        archive.unlink()
+'''
+
+REMOTE_SUPERVISOR = '''
+import fcntl, json, pathlib, subprocess, sys
+
+directory = pathlib.Path(sys.argv[1])
+receipt = directory / 'exit'
+started = directory / 'started'
+with (directory / 'launch.lock').open('ab') as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    if started.exists() or receipt.exists():
+        sys.exit(0)
+    with (directory / 'log').open('wb') as output:
+        # Only the detached supervisor commits to running the command.
+        started.touch()
+        try:
+            status = subprocess.call(json.loads(sys.argv[2]), stdin=subprocess.DEVNULL,
+                                     stdout=output, stderr=output)
+        except OSError as error:
+            output.write((str(error) + '\\n').encode())
+            status = 126
+    temporary = receipt.with_suffix('.tmp')
+    temporary.write_text(str(128 - status if status < 0 else status))
+    temporary.replace(receipt)
+'''
+
+WATCH_REMOTE = '''
+import json, pathlib, subprocess, sys, time
+
+token, supervisor, argv = sys.argv[1:]
+# Keep receipts out of the script's working directory and bind each launch to its token.
+directory = pathlib.Path('..') / ('.run-' + token)
+result = directory / 'exit'
+log = directory / 'log'
+directory.mkdir(mode=0o700, exist_ok=True)
+if not (directory / 'started').exists() and not result.exists():
+    command = ['sh', '-c', 'cp -R ../../base/. . && exec "$@"', 'sh', *json.loads(argv)]
+    subprocess.Popen([sys.executable, '-c', supervisor, str(directory), json.dumps(command)],
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                     start_new_session=True)
+
+while not log.exists():
+    time.sleep(.05)
+with log.open('rb') as output:
+    while True:
+        finished = result.is_file()
+        while True:
+            block = output.read(64 * 1024)
+            if not block:
+                break
+            sys.stdout.buffer.write(block)
+        sys.stdout.buffer.flush()
+        if finished:
+            break
+        time.sleep(.08)
+print('\\n' + token + ':' + result.read_text(), flush=True)
 '''
 
 
@@ -1207,6 +1319,31 @@ def remote_cd(root, command):
     return f'cd {shlex.quote(root)} && {command}'
 
 
+def file_digest(data):
+    data.seek(0)
+    checksum = hashlib.sha256()
+    for block in iter(lambda: data.read(1024 * 1024), b''):
+        checksum.update(block)
+    return checksum.hexdigest()
+
+
+def reconnect(operation, host, *, cancel=None):
+    """Retry failed SSH exchanges within their existing operation deadline."""
+    deadline = time.monotonic() + host['operation_timeout']
+    for attempt, pause in enumerate((.2, .6, 1.5, 0)):
+        check_cancel(cancel)
+        remaining = max(.001, deadline - time.monotonic())
+        try:
+            return operation(attempt, {**host, 'operation_timeout': remaining})
+        except subprocess.CalledProcessError as error:
+            if error.returncode != 255 or not pause or time.monotonic() + pause >= deadline:
+                raise
+        if cancel is None:
+            time.sleep(pause)
+        else:
+            cancel.wait(pause)
+
+
 def upload(host, root, workspace, entries, *, cancel=None):
     if not entries:
         return
@@ -1222,10 +1359,98 @@ def upload(host, root, workspace, entries, *, cancel=None):
                     with path.open('rb') as payload:
                         archive.addfile(archive.gettarinfo(path, arcname=target), CancelReader(payload, cancel))
         size = data.tell()
-        data.seek(0)
+        checksum = file_digest(data)
+        token = '.cloud-compute-upload-' + uuid4().hex
+        extract = 'tar -xzf -' if compressed else 'tar -xf -'
+
+        def command(action):
+            return remote_cd(workspace, shlex.join(['python3', '-c', RECEIVE_UPLOAD, token,
+                                                   str(action), str(size), checksum, extract]))
+
+        def send(attempt, connection):
+            offset = 0
+            if attempt:
+                probe_started = time.monotonic()
+                observation = ssh(connection, command('size'), capture_output=True, text=True, check=True, cancel=cancel)
+                remaining = connection['operation_timeout'] - (time.monotonic() - probe_started)
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired('resume upload', host['operation_timeout'])
+                connection = {**connection, 'operation_timeout': remaining}
+                offset = int(observation.stdout)
+                if not 0 <= offset <= size:
+                    raise ValueError('Remote upload offset is outside the archive')
+                if offset:
+                    log(f'[{host["ssh"]}] Resuming upload at byte {offset}')
+            data.seek(offset)
+            ssh(connection, command(offset), stdin=data, check=True, cancel=cancel)
+            return not attempt
+
         started = time.monotonic()
-        ssh(host, remote_cd(workspace, 'tar -xzf -' if compressed else 'tar -xf -'), stdin=data, check=True, cancel=cancel)
-        observe_transfer(host, 'up', size, time.monotonic() - started)
+        if reconnect(send, host, cancel=cancel):
+            observe_transfer(host, 'up', size, time.monotonic() - started)
+
+
+def download(host, workspace, outputs, target, *, cancel=None, partial=None):
+    with (partial.open('a+b') if partial else tempfile.TemporaryFile()) as data:
+        def fetch(connection, offset, digest=''):
+            pack = shlex.join(['python3', '-c', PACK_OUTPUT, json.dumps(outputs), str(offset), digest,
+                               str(DOWNLOAD_PREFIX_MISMATCH)])
+            ssh(connection, remote_cd(workspace, pack), stdout=data, check=True, cancel=cancel)
+
+        def receive(attempt, connection):
+            started = time.monotonic()
+            offset = data.seek(0, os.SEEK_END)
+            digest = file_digest(data) if offset else ''
+            if offset:
+                log(f'[{host["ssh"]}] Resuming download at byte {offset}')
+            try:
+                fetch(connection, offset, digest)
+            except subprocess.CalledProcessError as error:
+                if not offset or error.returncode != DOWNLOAD_PREFIX_MISMATCH:
+                    raise
+                data.truncate(0)
+                data.seek(0)
+                remaining = connection['operation_timeout'] - (time.monotonic() - started)
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired('restart download', host['operation_timeout']) from None
+                log(f'[{host["ssh"]}] Restarting download from byte 0')
+                fetch({**connection, 'operation_timeout': remaining}, 0)
+                return False
+            return not attempt and not offset
+
+        started = time.monotonic()
+        uninterrupted = reconnect(receive, host, cancel=cancel)
+        elapsed = time.monotonic() - started
+        size = data.seek(0, os.SEEK_END)
+        data.seek(0)
+        collect(data, outputs, target, cancel=cancel)
+        if uninterrupted:
+            observe_transfer(host, 'down', size, elapsed)
+
+
+def recovery_files(results):
+    return sorted((results / '.recovery').glob('*.json'))
+
+
+def record_json(path, data):
+    pending = path.with_suffix('.tmp')
+    pending.write_text(json.dumps(data, ensure_ascii=False) + '\n')
+    pending.replace(path)
+
+
+def clear_recovery(note):
+    note.with_suffix('.part').unlink(missing_ok=True)
+    note.unlink(missing_ok=True)
+
+
+@contextmanager
+def run_directory_lock(results):
+    with (results / '.run.lock').open('ab') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ValueError('The original run or a recovery is still active') from None
+        yield
 
 
 def workspace_template(host):
@@ -1512,6 +1737,7 @@ def run_shard(host, root, shared, shard, mode, remote, local, results, reservati
         status['backend_requested'] = 'cuda'
     start = time.monotonic()
     stage = 'setup'
+    note = None
     try:
         check_cancel(cancel)
         log(f'[{prefix}] preparing')
@@ -1527,28 +1753,37 @@ def run_shard(host, root, shared, shard, mode, remote, local, results, reservati
                 upload(host, root, work, shard_inputs(shard), cancel=cancel)
             stage = 'command'
             completion = uuid4().hex
-            worker.extend([completion, reservation or '', host_probe.WORKER_MARKER])
+            worker.extend([completion if cancel is not None else '', reservation or '', host_probe.WORKER_MARKER])
+            command_timeout = shard['timeout_seconds'] + min(30, host['operation_timeout'])
+            command_start = time.monotonic()
             if cancel is not None:
                 environment.append('CLOUD_COMPUTE_CANCEL_ON_DISCONNECT=1')
-            command = remote_cd(work, 'cp -R ../../base/. . && ' + shlex.join([*environment, *worker]))
-            command_start = time.monotonic()
-            status['exit_code'] = stream([*SSH, '--', host['ssh'], command], prefix, completion=completion,
-                                         timeout=shard['timeout_seconds'] + min(30, host['operation_timeout']),
-                                         cancel=cancel)
+                command = remote_cd(work, 'cp -R ../../base/. . && ' + shlex.join([*environment, *worker]))
+                status['exit_code'] = stream([*SSH, '--', host['ssh'], command], prefix, completion=completion,
+                                             timeout=command_timeout, cancel=cancel)
+            else:
+                note = results / '.recovery' / f'{name}.json'
+                note.parent.mkdir(mode=0o700, exist_ok=True)
+                record_json(note, {'host': host['ssh'], 'workspace': work, 'token': completion,
+                                   'outputs': shard['outputs'], 'requested_backend':
+                                   ('cuda' if cuda else 'cpu') if shard.get('report_backend') else None})
+                command = remote_cd(work, 'exec ' + shlex.join(['python3', '-u', '-c', WATCH_REMOTE,
+                    completion, REMOTE_SUPERVISOR, json.dumps([*environment, *worker])]))
+
+                def watch(attempt, connection):
+                    if attempt:
+                        log(f'[{prefix}] Reconnecting to the same remote execution')
+                    return stream([*SSH, '--', host['ssh'], command], prefix, completion=completion,
+                                  timeout=connection['operation_timeout'])
+
+                status['exit_code'] = reconnect(watch, {**host, 'operation_timeout': command_timeout})
             if status['exit_code'] is None:
                 raise AttemptCanceled
             status['command_seconds'] = round(time.monotonic() - command_start, 3)
             if status['exit_code'] == 0 and shard['outputs']:
                 stage = 'download'
-                pack = shlex.join(['python3', '-c', PACK_OUTPUT, json.dumps(shard['outputs'])])
-                with tempfile.TemporaryFile() as data:
-                    started = time.monotonic()
-                    ssh(host, remote_cd(work, pack), stdout=data, check=True, cancel=cancel)
-                    elapsed = time.monotonic() - started
-                    size = data.seek(0, os.SEEK_END)
-                    data.seek(0)
-                    collect(data, shard['outputs'], target, cancel=cancel)
-                    observe_transfer(host, 'down', size, elapsed)
+                download(host, work, shard['outputs'], target, cancel=cancel,
+                         partial=note.with_suffix('.part') if note else None)
         else:
             work = local / name
             work.mkdir()
@@ -1658,21 +1893,30 @@ class RollingDispatch:
 
 
 def execute(root, job, selected, output, report, policy, sample_worker, reservations, *, config=None, first_check=False,
-            planning=None, results=None):
+            planning=None):
+    output.mkdir(exist_ok=True, parents=True)
+    results = Path(tempfile.mkdtemp(prefix='run-', dir=output)).resolve()
+    log(f'Results: {results}')
+    with run_directory_lock(results):
+        record_json(results / '.task-structure.json', report['task_structure'])
+        summary = execute_shards(root, job, selected, results, report, policy, sample_worker, reservations,
+                                 config=config, first_check=first_check, planning=planning)
+        summary.pop('remaining_estimated_budget')
+        return write_summary(results, summary)
+
+
+def execute_shards(root, job, selected, results, report, policy, sample_worker, reservations, *, config=None,
+                   first_check=False, planning=None):
     start = time.monotonic()
-    stage_run = results is not None
-    if not stage_run:
-        output.mkdir(exist_ok=True, parents=True)
-        results = Path(tempfile.mkdtemp(prefix='run-', dir=output)).resolve()
-        log(f'Results: {results}')
     progress = results / '.status'
     progress.mkdir(exist_ok=True)
 
     def save_status(status):
         target = progress / (status['id'] + '.json')
-        pending = target.with_suffix('.tmp')
-        pending.write_text(json.dumps(status, ensure_ascii=False) + '\n')
-        pending.replace(target)
+        record_json(target, status)
+        if status['host'] != 'local' and status['state'] in ('succeeded', 'failed'):
+            # Keep the small receipt until the whole run's report is published.
+            (results / '.recovery' / target.with_suffix('.part').name).unlink(missing_ok=True)
         return status
 
     local, hosts, budget, saving, dynamic = policy
@@ -2009,10 +2253,8 @@ def execute(root, job, selected, output, report, policy, sample_worker, reservat
                 'cuda_local_reference_provisional', 'backend_comparison'):
         if key in report:
             summary[key] = report[key]
-    if stage_run:
-        summary['remaining_estimated_budget'] = budget
-        return summary
-    return write_summary(results, summary)
+    summary['remaining_estimated_budget'] = budget
+    return summary
 
 
 def stage_inputs(root, stage_root, job, parent_status):
@@ -2043,9 +2285,16 @@ def stage_inputs(root, stage_root, job, parent_status):
 
 def execute_graph(root, job, selected, output, report, policy, reservations, *, config=None,
                   allow_cloud=False, first_check=False, planning=None):
-    started = time.monotonic()
     output.mkdir(exist_ok=True, parents=True)
     results = Path(tempfile.mkdtemp(prefix='run-', dir=output)).resolve()
+    with run_directory_lock(results):
+        record_json(results / '.task-structure.json', report['task_structure'])
+        return execute_stages(root, job, selected, results, report, policy, reservations, config=config,
+                              allow_cloud=allow_cloud, first_check=first_check, planning=planning)
+
+
+def execute_stages(root, job, selected, results, report, policy, reservations, *, config, allow_cloud, first_check, planning):
+    started = time.monotonic()
     progress = results / '.status'
     progress.mkdir()
     completed, reports = {}, []
@@ -2096,9 +2345,9 @@ def execute_graph(root, job, selected, output, report, policy, reservations, *, 
                 batch['jobs'] = runnable
                 if report['backend'] in ('cuda', 'mixed') and 'cuda' not in batch['requires']:
                     batch['requires'] = [*batch['requires'], 'cuda']
-            result = execute(batch_root, batch, selected, output, report, current_policy, None,
-                             current_reservations, config=config, first_check=first_check and index == 0,
-                             planning=planning, results=results)
+            result = execute_shards(batch_root, batch, selected, results, report, current_policy, None,
+                                    current_reservations, config=config, first_check=first_check and index == 0,
+                                    planning=planning)
         completed.update((item['id'], item) for item in result['jobs'])
         stage_report = {key: result[key] for key in ('jobs', 'selected', 'backend', 'elapsed_seconds',
             'planning_seconds', 'estimated_delivery_seconds', 'probe', 'cuda_hosts', 'switch', 'replans',
@@ -2121,10 +2370,102 @@ def execute_graph(root, job, selected, output, report, policy, reservations, *, 
     return write_summary(results, summary)
 
 
+def summary_exit_code(summary):
+    return int(summary.get('interrupted_execution', False) or
+               any(item['state'] != 'succeeded' for item in summary['jobs']))
+
+
 def write_summary(results, summary):
-    (results / 'summary.json').write_text(json.dumps(summary, ensure_ascii=False, indent=2) + '\n')
+    target = results / 'summary.json'
+    pending = target.with_suffix('.tmp')
+    pending.write_text(json.dumps(summary, ensure_ascii=False, indent=2) + '\n')
+    pending.replace(target)
+    for item in summary['jobs']:
+        if item['state'] in ('succeeded', 'failed'):
+            clear_recovery(results / '.recovery' / (item['id'] + '.json'))
     print(json.dumps(summary, ensure_ascii=False), flush=True)
-    return int(any(item['state'] != 'succeeded' for item in summary['jobs']))
+    return summary_exit_code(summary)
+
+
+def recover_shards(results, config):
+    """Retrieve existing remote results without ever submitting a shard command."""
+    configured = default_profile(config)
+    _, hosts, *_ = read_profile(configured, True)
+    available = {host['ssh']: host for host in hosts}
+    summary_path = results / 'summary.json'
+    summary = (json.loads(summary_path.read_text()) if summary_path.is_file() else
+               {'directory': str(results), 'interrupted_execution': True})
+    progress = results / '.status'
+    statuses = {path.stem: json.loads(path.read_text()) for path in progress.glob('*.json')}
+    notes = recovery_files(results)
+    if not notes:
+        raise ValueError('No recoverable cloud shards in this run')
+    for note in notes:
+        name = note.stem
+        if statuses.get(name, {}).get('state') in ('succeeded', 'failed'):
+            continue
+        status = dict(statuses.get(name, {'id': name, 'exit_code': None, 'state': 'unknown'}))
+        statuses[name] = status
+        try:
+            record = json.loads(note.read_text())
+            status['host'] = record['host']
+            work, token = record['workspace'], record['token']
+            if (not ID.fullmatch(name) or not re.fullmatch(r'[a-f0-9]{32}', token) or
+                    not re.fullmatch(r'/(?:[^\r\n]*/)?\.cloud-compute\.[A-Za-z0-9]+/jobs/' + re.escape(name), work)):
+                raise ValueError('Invalid remote recovery receipt')
+            status['remote_workspace'] = work
+            host = available.get(record['host'])
+            if host is None or record['host'] not in active_worker_names(configured):
+                raise ValueError('The original worker is no longer enabled in the local profile')
+            receipt = f'../.run-{token}/exit'
+            command = remote_cd(work, f'if [ -f {receipt} ]; then cat {receipt}; fi')
+            response = ssh(host, command, capture_output=True, text=True, check=True).stdout.strip()
+            if not response:
+                raise ValueError('No exit receipt yet. Check again after the remote command finishes.')
+            code = int(response)
+            status.update(exit_code=code, state='failed' if code else 'result_unavailable')
+            if not code:
+                outputs = paths(record['outputs'], 'recovery outputs')
+                target = results / name
+                if outputs:
+                    with tempfile.TemporaryDirectory(dir=results, prefix='.recover-') as staging:
+                        collected = Path(staging) / name
+                        download(host, work, outputs, collected, partial=note.with_suffix('.part'))
+                        if expected := record['requested_backend']:
+                            with (collected / BACKEND_REPORT).open('rb') as handle:
+                                if handle.read(16).strip() != expected.encode('ascii'):
+                                    raise ValueError('Recovered backend report does not match the requested backend')
+                            status['backend_reported'] = expected
+                        shutil.rmtree(target, ignore_errors=True)
+                        collected.replace(target)
+                    status['outputs'] = str(target)
+                status['state'] = 'succeeded'
+            for key in ('error', 'failure_kind', 'stage'):
+                status.pop(key, None)
+            if code:
+                status.update(stage='command', failure_kind='script_exit')
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError, tarfile.TarError) as error:
+            status['recovery_error'] = str(error)
+        else:
+            status['recovered'] = True
+            status.pop('recovery_error', None)
+        record_json(progress / note.name, status)
+    summary['jobs'] = [statuses[name] for name in sorted(statuses)]
+    for stage in summary.get('stages', []):
+        stage['jobs'] = [statuses[item['id']] for item in stage['jobs']]
+    if summary.get('interrupted_execution'):
+        recorded = results / '.task-structure.json'
+        if recorded.is_file():
+            structure = json.loads(recorded.read_text())
+            summary['task_structure'] = structure
+            expected = {name for stage in structure['stages'] for name in stage}
+            missing = sorted(expected - statuses.keys())
+            if missing:
+                summary['unrecorded_shards'] = missing
+            else:
+                summary.pop('unrecorded_shards', None)
+                summary.pop('interrupted_execution')
+    return write_summary(results, summary)
 
 
 def probe_candidates(job, local, hosts, budget, saving, dynamic, worker, local_route):
@@ -2448,7 +2789,7 @@ def main():
             return 2
     parser = argparse.ArgumentParser(prog='cloud-compute-skill', description=__doc__,
                                      epilog='Use hosts --help to discover and configure SSH workers.')
-    parser.add_argument('mode', choices=('plan', 'run', 'probe', 'check'))
+    parser.add_argument('mode', choices=('plan', 'run', 'probe', 'check', 'recover'))
     parser.add_argument('manifest', type=Path, nargs='?')
     parser.add_argument('--config', type=Path, help='Worker profile in JSON')
     parser.add_argument('--sample-worker', help='Pin an explicitly approved sample to an SSH alias for calibration')
@@ -2460,6 +2801,12 @@ def main():
     parser.add_argument('--output', type=Path, default=Path('.cloud-compute-results'))
     args = parser.parse_args()
     try:
+        if args.mode == 'recover':
+            if not args.manifest or not args.allow_cloud:
+                parser.error('recover requires a run directory and --allow-cloud')
+            results = args.manifest.resolve(strict=True)
+            with run_directory_lock(results):
+                return recover_shards(results, args.config)
         if args.mode == 'check':
             if args.manifest:
                 parser.error('check does not take a manifest')

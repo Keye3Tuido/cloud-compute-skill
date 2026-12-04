@@ -119,7 +119,7 @@ class CloudComputeTests(unittest.TestCase):
         calls = self.root / 'pipeline-ssh-calls'
         self.simulate_ssh('case "$command" in\n'
                           f'  *"tar -xf -"*) echo upload >> "{calls}";;\n'
-                          f'  *"tarfile.open(fileobj=sys.stdout.buffer"*) echo download >> "{calls}";;\n'
+                          f'  *CLOUD_COMPUTE_PACK_OUTPUT*) echo download >> "{calls}";;\n'
                           'esac\nsleep 0.04')
         produce = ['python3', '-c', 'from pathlib import Path as P; '
                    'P("data.bin").write_bytes(P("shared.txt").read_bytes() * 300_000)']
@@ -774,6 +774,117 @@ class CloudComputeTests(unittest.TestCase):
         failure = report['replans'][0]['failures'][0]
         self.assertEqual((failure['stage'], failure['failure_kind']), ('upload', 'timeout'))
         self.assertEqual((directory / 'a/result.txt').read_text(), 'done a')
+
+    def test_interrupted_upload_and_download_resume_at_verified_offsets(self):
+        payload = os.urandom(2 * 1024 * 1024)
+        (self.root / 'payload.bin').write_bytes(payload)
+        self.job['jobs'][0].update(inputs=['payload.bin'], outputs=['result.txt'], output_mb=2)
+        (self.root / 'script.py').write_text(
+            'from pathlib import Path\nPath("result.txt").write_bytes(Path("payload.bin").read_bytes())\n')
+        self.simulate_ssh('case "$command" in\n'
+                          '  *CLOUD_COMPUTE_RESUMABLE_UPLOAD*)\n'
+                          '    if [ ! -e "$HOME/upload-cut" ]; then touch "$HOME/upload-cut";\n'
+                          '      head -c 180000 | /bin/sh -c "$command" >/dev/null 2>&1; exit 255; fi;;\n'
+                          '  *"Missing or unsafe output"*)\n'
+                          '    if [ ! -e "$HOME/download-cut" ]; then touch "$HOME/download-cut";\n'
+                          '      /bin/sh -c "$command" 2>/dev/null | head -c 180000; exit 255; fi;;\n'
+                          'esac')
+        result, directory = self.run_job('--allow-cloud')
+        self.assertEqual(json.loads(result.stdout)['jobs'][0]['host'], 'demo')
+        self.assertEqual((directory / 'a/result.txt').read_bytes(), payload)
+        self.assertIn('Resuming upload at byte 180000', result.stderr)
+        self.assertIn('Resuming download at byte 180000', result.stderr)
+
+    def test_download_restarts_from_zero_when_the_prefix_no_longer_matches(self):
+        (self.root / 'script.py').write_text(
+            'from pathlib import Path\nPath("result.txt").write_bytes(b"A" * 500_000)\n')
+        self.job['jobs'][0]['output_mb'] = .5
+        self.simulate_ssh('case "$command" in\n'
+                          '  *CLOUD_COMPUTE_PACK_OUTPUT*)\n'
+                          '    if [ ! -e "$HOME/download-cut" ]; then touch "$HOME/download-cut";\n'
+                          '      printf "corrupted prefix"; exit 255; fi;;\n'
+                          'esac')
+        result, directory = self.run_job('--allow-cloud')
+        self.assertEqual(json.loads(result.stdout)['jobs'][0]['host'], 'demo')
+        self.assertIn('Restarting download from byte 0', result.stderr)
+        self.assertEqual((directory / 'a/result.txt').read_bytes(), b'A' * 500_000)
+
+    def test_reconnection_starts_cloud_job_if_first_watcher_died_before_launch(self):
+        trace = self.home / 'executions'
+        (self.root / 'script.py').write_text(
+            'from pathlib import Path\n'
+            f'with Path({str(trace)!r}).open("a") as trace: trace.write("once\\n")\n'
+            'Path("result.txt").write_text("complete")\n')
+        failure = self.home / 'stop_before_launch.py'
+        failure.write_text(
+            'import os, signal, subprocess, sys\n'
+            'source = sys.argv[1]\n'
+            'subprocess.Popen = lambda *a, **kw: os.kill(os.getpid(), signal.SIGKILL)\n'
+            'sys.argv = sys.argv[1:]\n'
+            'exec(source)\n')
+        self.simulate_ssh('case "$command" in\n'
+                          '  *"PYTHONUNBUFFERED=1"*)\n'
+                          '    if [ ! -e "$HOME/launch-cut" ]; then touch "$HOME/launch-cut";\n'
+                          '      statement=$(printf "%s" "$command" | sed \'1s@python3 -u -c@python3 -u "$HOME/stop_before_launch.py"@\');\n'
+                          '      /bin/sh -c "$statement"; exit 255; fi;;\n'
+                          'esac')
+        self.job['jobs'][0].update(local_seconds=24, timeout_seconds=8)
+        self.profile['hosts'][0]['operation_timeout'] = 3
+        result, directory = self.run_job('--allow-cloud')
+        self.assertIn('Reconnecting to the same remote execution', result.stderr)
+        self.assertEqual(trace.read_text(), 'once\n')
+        self.assertEqual((directory / 'a/result.txt').read_text(), 'complete')
+
+    def test_connection_loss_during_cloud_execution_reattaches_without_restarting(self):
+        trace = self.home / 'executions'
+        (self.root / 'script.py').write_text(
+            'from pathlib import Path\nimport time\n'
+            f'with Path({str(trace)!r}).open("a") as trace: trace.write("once\\n")\n'
+            'time.sleep(.65)\nPath("result.txt").write_text("complete")\n')
+        self.simulate_ssh('case "$command" in\n'
+                          '  *"PYTHONUNBUFFERED=1"*)\n'
+                          '    if [ ! -e "$HOME/command-cut" ]; then touch "$HOME/command-cut";\n'
+                          '      /bin/sh -c "$command" >/dev/null 2>&1 & watcher=$!;\n'
+                          '      for attempt in 1 2 3 4 5 6 7 8 9 10; do\n'
+                          '        test ! -s "$HOME/executions" || break; sleep .05; done;\n'
+                          '      kill "$watcher" 2>/dev/null; wait "$watcher" 2>/dev/null; exit 255; fi;;\n'
+                          'esac')
+        result, directory = self.run_job('--allow-cloud')
+        self.assertTrue((self.home / 'command-cut').is_file())
+        self.assertEqual(json.loads(result.stdout)['jobs'][0]['host'], 'demo')
+        self.assertEqual(trace.read_text(), 'once\n')
+        self.assertEqual((directory / 'a/result.txt').read_text(), 'complete')
+
+    def test_recovery_can_collect_after_the_local_runner_is_killed(self):
+        started, proceed = self.home / 'started', self.home / 'proceed'
+        (self.root / 'script.py').write_text(
+            'from pathlib import Path\nimport time\n'
+            f'with Path({str(started)!r}).open("a") as trace: trace.write("once\\n")\n'
+            f'while not Path({str(proceed)!r}).exists(): time.sleep(.02)\n'
+            'Path("result.txt").write_text("survived")\n')
+        self.job['jobs'][0]['timeout_seconds'] = 12
+        argv, options = self.invocation('run', '--allow-cloud')
+        with subprocess.Popen(argv, **options, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as runner:
+            try:
+                deadline = time.monotonic() + 5
+                while not started.exists() and time.monotonic() < deadline:
+                    time.sleep(.02)
+                self.assertTrue(started.exists())
+                runner.kill()
+                runner.wait(timeout=3)
+            finally:
+                proceed.touch()
+        directory, = (self.root / '.cloud-compute-results').glob('run-*')
+        self.assertFalse((directory / 'summary.json').exists())
+        command = [sys.executable, str(CLI), 'recover', str(directory), '--config', 'profile.json', '--allow-cloud']
+        for _ in range(10):
+            recovered = subprocess.run(command, **options, capture_output=True, text=True, timeout=5)
+            if recovered.returncode == 0:
+                break
+            time.sleep(.05)
+        self.assertEqual(recovered.returncode, 0, recovered.stderr or recovered.stdout)
+        self.assertEqual((directory / 'a/result.txt').read_text(), 'survived')
+        self.assertEqual(started.read_text(), 'once\n')
 
     def test_disconnect_after_launch_does_not_retry_and_keeps_prior_output(self):
         self.profile['hosts'][0]['slots'] = 1
