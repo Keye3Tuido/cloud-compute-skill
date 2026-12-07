@@ -1984,6 +1984,20 @@ class CloudComputeTests(unittest.TestCase):
         for index in range(4):
             self.assertEqual((directory / f'shard-{index}/result.txt').read_text(), f'done shard-{index}')
 
+    def test_shared_queue_runs_as_many_local_lanes_as_the_plan_reports(self):
+        self.simulate_ssh('exit 255')
+        del self.profile['local_slots']
+        (self.root / 'script.py').write_text('from pathlib import Path\nimport sys, time\n'
+                                             'time.sleep(1)\nPath("result.txt").write_text(sys.argv[1])\n')
+        self.job = {'shared': ['script.py'], 'restart_safe': True, 'jobs': [
+            {'id': f's{index}', 'argv': ['python3', 'script.py', f's{index}'],
+             'outputs': ['result.txt'], 'local_seconds': 1, 'timeout_seconds': 60} for index in range(4)]}
+        result, _ = self.run_job('--allow-cloud')
+        report = json.loads(result.stdout)
+        self.assertEqual(report['switch']['reason'], 'shared work queue')
+        self.assertEqual(len(report['selected']['lanes']), 4)
+        self.assertLess(report['elapsed_seconds'], 3)
+
     def test_workers_offline_for_the_whole_run_finish_locally_and_report_it(self):
         self.simulate_ssh('exit 255')
         (self.root / 'script.py').write_text('from pathlib import Path\nimport sys, time\n'

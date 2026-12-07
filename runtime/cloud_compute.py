@@ -2717,7 +2717,9 @@ def execute_shards(root, job, selected, results, report, policy, sample_worker, 
     batch, route = job, selected
     if probe_hosts_for_trial or metal_race:
         pool = WorkPool(job['jobs'])
-        slots = max(1, local.get('slots') or 1)
+        # Run as many local lanes as the plan reported, so the estimate and the queue agree.
+        planned = sum(1 for lane in selected['lanes'] if lane['host']['ssh'] == 'local')
+        slots = max(1, planned or local.get('slots') or 1)
 
         def local_duration(name):
             shard = by_id[name]
