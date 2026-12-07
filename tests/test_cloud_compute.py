@@ -1566,6 +1566,116 @@ class CloudComputeTests(unittest.TestCase):
         self.assertEqual(summary['jobs'][0]['host'], 'local')
         self.assertEqual((directory / 'a/result.txt').read_text(), 'done a')
 
+    def cpu_only_job(self, count=1, seconds=60):
+        self.job.update(backend='auto')
+        self.job['jobs'] = [dict(self.shard(f's{i}', seconds), backend='cpu') for i in range(count)]
+        self.profile['hosts'][0].update(speedup=20, setup_seconds=0, transfer_seconds=.01)
+
+    def record_speeds(self, speeds):
+        folder = self.home / '.local/state/cloud-compute-skill'
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / 'speeds.json').write_text(json.dumps(speeds))
+
+    def test_recorded_speeds_are_read_back_into_the_profile(self):
+        from unittest.mock import patch
+        from runtime.cloud_compute import record_speed, read_profile
+
+        self.invocation('plan')  # Writes this test's profile file.
+        state = self.home / 'state'
+        with patch('runtime.cloud_compute.state_path', return_value=state):
+            record_speed('demo', 'cpu', .25)
+            record_speed('demo', 'cpu', .75)          # Moving average of the two measurements.
+            local, hosts, *_ = read_profile(self.root / 'profile.json', True)
+        self.assertAlmostEqual(hosts[0]['measured']['cpu'], .5, places=3)
+        self.assertEqual(hosts[0]['speedup'], self.profile['hosts'][0]['speedup'])  # The declared value is kept.
+
+    def test_cpu_only_shard_keeps_local_when_the_worker_speed_is_a_guess(self):
+        # A declared speedup is not a measurement: it must not move CPU-only work off the measured machine.
+        self.cpu_only_job()
+        self.assertEqual(self.plan('--allow-cloud')['selected']['mode'], 'local')
+
+    def test_cpu_only_shard_moves_to_a_worker_measured_faster(self):
+        self.cpu_only_job()
+        self.record_speeds({'demo': {'cpu': .1}})
+        selected = self.plan('--allow-cloud')['selected']
+        self.assertEqual(selected['mode'], 'remote')
+        self.assertLess(selected['estimated_seconds'], 10)  # 60 s locally, measured 10x faster, plus overhead.
+
+    def test_cpu_only_shard_keeps_local_when_the_worker_is_measured_slower(self):
+        self.cpu_only_job()
+        self.record_speeds({'demo': {'cpu': 2}})
+        self.assertEqual(self.plan('--allow-cloud')['selected']['mode'], 'local')
+
+    def test_cpu_shard_timings_in_the_manifest_count_as_measurements(self):
+        self.cpu_only_job()
+        self.job['jobs'][0]['worker_seconds'] = {'demo': 5}
+        self.assertEqual(self.plan('--allow-cloud')['selected']['mode'], 'remote')
+
+    def test_a_finished_remote_cpu_shard_records_its_measured_speed(self):
+        self.cpu_only_job(seconds=6)
+        self.job['jobs'][0]['worker_seconds'] = {'demo': .3}  # Lets the first copy go remote.
+        report = json.dumps({'os': 'Linux', 'arch': 'x86_64', 'visible_cpus': 8, 'running_jobs': 0,
+                             'memory_available_bytes': 8 << 30})
+        (self.root / 'probe.json').write_text(report)
+        self.simulate_ssh('case "$command" in\n'
+                          '  *"capacity-only"*"mktemp"*) cat "%s"; echo; command="workspace=${command##*&& workspace=}";;\n'
+                          '  *"def local_capacity"*) cat "%s"; exit 0;;\n'
+                          'esac\n'
+                          'export TEST_CLOUD=1' % (self.root / 'probe.json', self.root / 'probe.json'))
+        with (self.root / 'script.py').open('a') as script:
+            script.write('import os, time\n'
+                         'time.sleep(.3)\n'
+                         'if os.environ.get("CLOUD_COMPUTE_BACKEND_REPORT"):\n'
+                         '    Path(os.environ["CLOUD_COMPUTE_BACKEND_REPORT"]).write_text(os.environ["CLOUD_COMPUTE_BACKEND"])\n')
+        result, _ = self.run_job('--allow-cloud')
+        summary = json.loads(result.stdout)
+        self.assertEqual(summary['jobs'][0]['host'], 'demo', result.stderr[-2000:])
+        speeds = json.loads((self.home / '.local/state/cloud-compute-skill/speeds.json').read_text())
+        self.assertIn('cpu', speeds['demo'])
+        self.assertLess(speeds['demo']['cpu'], 1)  # About 0.3 s of a 6 s declared shard.
+        self.assertGreater(speeds['demo']['cpu'], 0)
+
+    def model_hosts(self, measured, extra=()):
+        """Real profile entries, so every field the scheduler reads is present."""
+        from runtime.cloud_compute import read_profile
+
+        workers = [{'ssh': name, 'slots': 1, 'speedup': 1, 'up_mbps': 100, 'down_mbps': 100,
+                    'setup_seconds': 0, 'transfer_seconds': 0, 'price_per_hour': 0} for name, _ in measured]
+        local_profile = self.root / 'model-profile.json'
+        local_profile.write_text(json.dumps({'local_slots': 1, 'hosts': [*workers, *extra]}))
+        local, hosts, *_ = read_profile(local_profile, True)
+        for host in hosts:
+            host['measured'] = {kind: ratio for name, ratio in measured
+                                for kind in ('cpu',) if name == host['ssh']}
+        return local, hosts
+
+    def test_allocation_matches_the_model_for_measured_cpu_speeds(self):
+        from runtime.cloud_compute import read_job, schedule
+
+        # Model: three 10 s shards, one lane per machine, the worker measured at 5 s per shard.
+        self.cpu_only_job(count=3, seconds=10)
+        (self.root / 'job.json').write_text(json.dumps(self.job))
+        root, job = read_job(self.root / 'job.json')
+        local, hosts = self.model_hosts([('demo', .5)])
+        route = schedule(job, [local, *hosts], 'rolling')
+        split = {lane['host']['ssh']: len(lane['jobs']) for lane in route['lanes']}
+        self.assertEqual(split, {'demo': 2, 'local': 1})   # The optimal split for those times.
+        self.assertLessEqual(route['estimated_seconds'], 10.5)  # One 10 s shard plus small transfers.
+
+    def test_unmeasured_worker_is_not_in_the_measured_allocation(self):
+        from runtime.cloud_compute import read_job, schedule
+
+        self.cpu_only_job(count=2, seconds=10)
+        (self.root / 'job.json').write_text(json.dumps(self.job))
+        root, job = read_job(self.root / 'job.json')
+        local, hosts = self.model_hosts([('demo', .5)])
+        guess = {**hosts[0], 'ssh': 'other', 'speedup': 100, 'measured': {}}
+        route = schedule(job, [local, hosts[0], guess], 'rolling')
+        used = {lane['host']['ssh'] for lane in route['lanes']}
+        self.assertNotIn('other', used)  # A guessed 100x worker never enters a measured allocation.
+        self.assertLessEqual(used, {'demo', 'local'})
+        self.assertLessEqual(route['estimated_seconds'], 10.5)
+
     def test_stalled_gpu_measurement_does_not_block_other_gpus(self):
         # Two GPUs: one answers fast, the other's measurement hangs. The fast one must still take over,
         # and the shard stuck on the slow GPU must not be started a second time on the fast one.

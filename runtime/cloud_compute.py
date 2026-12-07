@@ -457,6 +457,7 @@ def read_profile(config, allow_cloud, *, profile=None):
         raise ValueError('min_saving must be less than 1')
     hosts = []
     seen = {'local'}
+    recorded = recorded_speeds()
     for host in profile.get('hosts', []) if allow_cloud else []:
         if host.get('enabled') is False:
             continue
@@ -480,6 +481,9 @@ def read_profile(config, allow_cloud, *, profile=None):
                                       or any(char in work_root for char in '\0\r\n')):
             raise ValueError('work_root must be an absolute remote directory')
         host['operation_timeout'] = number(host.get('operation_timeout', 300), 'operation_timeout', 1)
+        measured = recorded.get(name, {})
+        host['measured'] = {kind: number(measured[kind], kind, 0.000001)
+                            for kind in SPEED_CLASSES if kind in measured}
         if type(host.get('compress', False)) is not bool:
             raise ValueError('compress must be true or false')
         hosts.append(host)
@@ -494,10 +498,56 @@ def transfer(host, size, direction, concurrency=1):
         size * 8 * concurrency / (host[f'{direction}_mbps'] * 1_000_000))
 
 
+SPEED_CLASSES = ('cpu', 'cuda')
+
+
+def shard_class(shard):
+    """Work class of one shard: explicitly CPU-only work is judged separately from GPU-capable work."""
+    return 'cpu' if shard.get('backend') == 'cpu' else 'cuda'
+
+
+def recorded_speeds():
+    """Per-worker measured seconds per declared local second, by work class, from finished shards."""
+    try:
+        data = json.loads((state_path() / 'speeds.json').read_text())
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def record_speed(name, kind, ratio, *, alpha=.5):
+    """Merge one real result into that worker's measured speed for `kind`, keeping the latest half."""
+    if name == 'local' or not (0 < ratio < 1_000_000):
+        return
+    folder = state_path()
+    folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with (folder / 'speeds.lock').open('ab') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        data = recorded_speeds()
+        entry = data.setdefault(name, {})
+        previous = entry.get(kind)
+        entry[kind] = round(ratio if previous is None else previous * (1 - alpha) + ratio * alpha, 6)
+        entry['updated'] = round(time.time(), 3)
+        pending = folder / 'speeds.tmp'
+        pending.write_text(json.dumps(data, indent=2, sort_keys=True) + '\n', encoding='utf-8')
+        pending.replace(folder / 'speeds.json')
+
+
+def speed_measured(host, shard):
+    """True when this host's speed for the shard's work class comes from a measurement, not a guess."""
+    if host['ssh'] == 'local' or host['ssh'] in shard.get('worker_seconds', {}):
+        return True
+    return shard_class(shard) in (host.get('measured') or {})
+
+
 def compute_seconds(host, job):
+    """Seconds this host should need. A measured value always beats a declared one."""
     calibrated = job.get('worker_seconds', {}).get(host['ssh'])
     if calibrated is not None:
         return calibrated
+    ratio = (host.get('measured') or {}).get(shard_class(job))
+    if ratio is not None:
+        return job['local_seconds'] * ratio
     return job['local_seconds'] / host['speedup']
 
 
@@ -593,7 +643,8 @@ def schedule(job, hosts, mode):
             return initial[name] + bulk + lane['work'] + compute_seconds(host, shard) + overhead(host, shard, mode, concurrency[name])
 
         lane = min((lane for lane in lanes if command_fits(lane['host'], shard) and
-                    shard_transfers_fit(lane['host'], shard, mode, concurrency[lane['host']['ssh']])),
+                    shard_transfers_fit(lane['host'], shard, mode, concurrency[lane['host']['ssh']]) and
+                    (shard_class(shard) != 'cpu' or speed_measured(lane['host'], shard))),
                    key=finish, default=None)
         if lane is None:
             return None
@@ -2385,9 +2436,13 @@ def execute_shards(root, job, selected, results, report, policy, sample_worker, 
                         pool.mark_measured(group)
                     elif not pool.measured(group):
                         learn(group, host, status, shard, template if cuda else None)
-                    if status['host'] == 'local' and status.get('command_seconds'):
-                        metrics['overrun'] = max(metrics['overrun'],
-                                                 status['command_seconds'] / shard['local_seconds'])
+                    if status.get('command_seconds') and shard['local_seconds'] > 0:
+                        if status['host'] == 'local':
+                            metrics['overrun'] = max(metrics['overrun'],
+                                                     status['command_seconds'] / shard['local_seconds'])
+                        else:
+                            record_speed(status['host'], shard_class(shard),
+                                         status['command_seconds'] / shard['local_seconds'])
                 elif status['state'] == 'canceled':
                     canceled.add(name)
                 else:
@@ -2465,6 +2520,8 @@ def execute_shards(root, job, selected, results, report, policy, sample_worker, 
                 shard = view.get(name)
                 if shard is None:
                     return None
+                if shard_class(shard) == 'cpu' and not speed_measured(host, shard):
+                    return None  # A guessed CPU speed never takes CPU-only work from a measured lane.
                 return compute_seconds(host, shard) + overhead(host, shard, 'rolling', max(1, host['slots']))
             return duration
 
@@ -2557,6 +2614,10 @@ def execute_shards(root, job, selected, results, report, policy, sample_worker, 
                             break
                         if rolling:
                             dispatcher.observe(index, shard, status)
+                        if (status['state'] == 'succeeded' and status['host'] != 'local'
+                                and status.get('command_seconds') and shard['local_seconds'] > 0):
+                            record_speed(status['host'], shard_class(shard),
+                                         status['command_seconds'] / shard['local_seconds'])
                         if 'remote_workspace' in status:
                             retain.set()
                         if remote and (status['state'] in ('unknown', 'not_started') or

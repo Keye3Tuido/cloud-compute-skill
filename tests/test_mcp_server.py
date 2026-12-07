@@ -43,7 +43,8 @@ class McpTests(unittest.IsolatedAsyncioTestCase):
 
     @asynccontextmanager
     async def connect(self, *args, fixed_profile=False):
-        env = {'PATH': f'{self.workspace}:{os.environ["PATH"]}'}
+        # A temporary home keeps worker speed and availability state out of the user's own files.
+        env = {'PATH': f'{self.workspace}:{os.environ["PATH"]}', 'HOME': str(self.workspace.parent)}
         config = ['--config', str(self.profile)]
         if fixed_profile:
             # A fresh home exercises the same fixed profile location as production.
