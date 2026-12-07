@@ -41,6 +41,7 @@ PROBE_MAX_AGE_SECONDS = 5
 LOCAL_RECHECK_FACTOR = 2  # Look at workers once running local shards take this many times longer than assumed.
 STALE_PENDING_SECONDS = 60
 LOCAL_REDECIDE_SECONDS = .5  # How often idle lanes and waiting workers look at the shared pool again.
+AVAILABILITY_RECHECK_SECONDS = 30  # Longest wait before a worker that could not be used is probed again.
 SPECULATE_MARGIN_SECONDS = 1  # A second copy of a running shard must finish at least this much sooner.
 FASTEST_MAX_STATES = 4096
 FASTEST_MAX_SHARDS = 32
@@ -2051,7 +2052,7 @@ class WorkPool:
                 for lane in [lane for lane in copies if lane[0] == group]:
                     copies.pop(lane)
                 self.excluded[name].add(group)
-                if not copies[name] and name not in self.done and name not in self.failed \
+                if not copies and name not in self.done and name not in self.failed \
                         and name not in self.unstarted:
                     self.unstarted.insert(0, name)
             self._close_failed()
@@ -2273,6 +2274,7 @@ def execute_shards(root, job, selected, results, report, policy, sample_worker, 
     trial_lock = Lock()
     trial_winners, trial_done, local_failures = {}, {}, {}
     remote_failures, canceled, group_shards = [], set(), Counter()
+    unreachable = set()  # Workers whose connection dropped during this run; probed again later.
     # A declared Metal path races the local CPU lanes on the same machine. It needs no transfer, so it
     # starts at once; whichever copy of a shard finishes first is kept and the other is canceled.
     metal_race = bool(job.get('backend') == 'auto' and 'metal' in job.get('gpu_backends', ())
@@ -2400,6 +2402,10 @@ def execute_shards(root, job, selected, results, report, policy, sample_worker, 
                     log(f'[{host["ssh"]}] {stage} failed: {error}')
                     remote_failures.append({'host': host['ssh'], 'stage': stage,
                                             'failure_kind': kind, 'error': str(error)})
+                    if kind in ('ssh_unavailable', 'timeout'):
+                        unreachable.add(host['ssh'])
+                        publish_notice(f'云算力主机 {host["ssh"]} 在运行中断开（{kind}），'
+                                       '其余分片改由其他通道执行。')
                     connection['failed'] = True
                     pool.fail(group, str(error))
                     return None
@@ -2496,6 +2502,61 @@ def execute_shards(root, job, selected, results, report, policy, sample_worker, 
                 publish_notice(notice)
         except (OSError, ValueError, TypeError, KeyError):
             pass
+        machines = {machine['host']: machine for machine in inspection['machines']}
+
+        def merge_machines(found):
+            for machine in found:
+                machines[machine['host']] = machine
+            ordered, seen = [], set()
+            for machine in inspection['machines'] + found:
+                name = machine['host']
+                if name not in seen:
+                    seen.add(name)
+                    ordered.append(machines[name])
+            inspection['machines'][:] = ordered
+
+        def availability_interval():
+            """Look at unusable workers a few times over the work that is left, between 2 and 30 seconds."""
+            pending = sum(by_id[name]['local_seconds'] for name in by_id if name not in trial_winners)
+            return max(2.0, min(AVAILABILITY_RECHECK_SECONDS, pending / 4))
+
+        def refresh_workers():
+            """Probe workers that could not be used; one that comes back joins the pool on its own."""
+            stale = [host for host in probe_hosts_for_trial
+                     if host['ssh'] in unreachable or not (machines.get(host['ssh']) or {}).get('reachable')]
+            occupied = [host for host in probe_hosts_for_trial
+                        if (machines.get(host['ssh']) or {}).get('reachable')
+                        and not machines[host['ssh']].get('available_slots')]
+            if not stale and not occupied:
+                return None
+            changed = False
+            try:
+                if stale:
+                    found = probe_hosts(local, stale, include_local=False, connectivity_only=True,
+                                        stop=stop_probe, timeout=SSH_PROBE_TIMEOUT_SECONDS)['machines']
+                    merge_machines(found)
+                    for machine in found:
+                        if machine['reachable']:
+                            unreachable.discard(machine['host'])
+                    changed = any(machine['reachable'] for machine in found)
+                    back = [host for host in stale if machines[host['ssh']].get('reachable')]
+                    if back:
+                        # A worker that just came back needs its capacity, not only its connection.
+                        merge_machines(probe_hosts(local, back, include_local=False, stop=stop_probe,
+                                                   timeout=SSH_PROBE_TIMEOUT_SECONDS)['machines'])
+                if occupied:
+                    found = probe_hosts(local, occupied, include_local=False, stop=stop_probe,
+                                        timeout=SSH_PROBE_TIMEOUT_SECONDS)['machines']
+                    merge_machines(found)
+                    changed = changed or any(machine.get('available_slots') for machine in found)
+            except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
+                return None
+            if not changed:
+                return None
+            try:
+                return check_availability(config, observations=inspection['machines'], wait=False)['notice']
+            except (OSError, ValueError, TypeError, KeyError):
+                return None
         if sample_aliases:
             sample_hosts = [host for host in probe_hosts_for_trial if host['ssh'] in sample_aliases]
             samples, budget = calibrate_workers(root, job, sample_hosts, inspection, budget,
@@ -2526,15 +2587,23 @@ def execute_shards(root, job, selected, results, report, policy, sample_worker, 
             return duration
 
         registered = set()
+        next_availability = time.monotonic() + availability_interval()
         while not stop_probe.is_set() and not pool.finished():
             pending = [by_id[name] for name in by_id if name not in trial_winners]
             if not pending:
                 return
+            if time.monotonic() >= next_availability:
+                if notice := refresh_workers():
+                    publish_notice(notice)
+                next_availability = time.monotonic() + availability_interval()
             probe_job = template or {**job, 'jobs': pending}
             try:
                 available = available_workers(probe_hosts_for_trial, inspection, probe_job, prune=True)
             except (OSError, ValueError, TypeError, KeyError):
                 return
+            for name in list(registered):
+                if not pool.groups.get(name, {}).get('active', True):
+                    registered.discard(name)  # A dropped worker that comes back may join again.
             for host in available:
                 name = host['ssh']
                 if name in registered or not still_enabled(name):

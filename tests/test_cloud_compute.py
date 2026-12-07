@@ -169,6 +169,34 @@ class CloudComputeTests(unittest.TestCase):
         self.assertEqual((directory / 'a/result.txt').read_text(), '2')
         self.assertIn(json.loads(result.stdout)['jobs'][0]['backend_reported'], ('cpu', 'cuda'))
 
+    def test_example_job_dispatches_and_collects_its_own_results(self):
+        example = Path(__file__).resolve().parents[1] / 'examples' / 'job.example.py'
+        (self.root / 'job.py').write_text(example.read_text())
+        env = {**os.environ, 'HOME': str(self.home)}
+
+        def job(*args, timeout=120):
+            return subprocess.run([sys.executable, 'job.py', *args], cwd=self.root, env=env,
+                                  capture_output=True, text=True, timeout=timeout)
+
+        manifest = job('manifest', '--cpu-seconds', '0.1')
+        self.assertEqual(manifest.returncode, 0, manifest.stderr)
+        declared = json.loads((self.root / 'job.json').read_text())
+        self.assertEqual(declared['shared'], ['job.py'])
+        self.assertEqual(len(declared['jobs']), 4)
+
+        result = subprocess.run([sys.executable, str(CLI), 'run', 'job.json'], cwd=self.root, env=env,
+                                capture_output=True, text=True, timeout=120)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        directory = json.loads(result.stdout)['directory']
+        collected = job('collect', directory)
+        self.assertEqual(collected.returncode, 0, collected.stderr)
+        results = json.loads((self.root / 'results.json').read_text())
+        local = job('local')
+        self.assertEqual(local.returncode, 0, local.stderr)
+        self.assertEqual(results['total'], json.loads(local.stdout)['total'])
+        self.assertEqual(results['shards'], 4)
+        self.assertEqual(results['workers'], [{'host': 'local', 'backend': 'cpu', 'shards': 4}])
+
     def test_auto_backend_compares_actual_backend_estimates_even_with_a_cuda_device(self):
         from unittest.mock import patch
         from runtime.cloud_compute import build_plan
@@ -271,7 +299,9 @@ class CloudComputeTests(unittest.TestCase):
         self.assertFalse(called.exists())
 
     def test_fast_network_can_justify_cloud_below_the_old_cutoff(self):
-        self.job['jobs'][0]['local_seconds'] = 4
+        # The probe budget is a quarter of the local estimate; a loaded machine can take over 1 s
+        # to answer, so keep enough work that a slow probe does not turn the route local.
+        self.job['jobs'][0]['local_seconds'] = 12
         self.profile['hosts'][0].update(speedup=100, setup_seconds=0, transfer_seconds=.005)
         report = self.plan('--allow-cloud')
         self.assertEqual(report['selected']['mode'], 'remote')
@@ -1917,6 +1947,54 @@ class CloudComputeTests(unittest.TestCase):
         self.assertEqual([item['id'] for item in jobs], list('abcdefghi'))
         for name in 'abcdefghi':
             self.assertEqual((directory / name / 'result.txt').read_text(), f'done {name}')
+
+    def test_a_worker_that_comes_online_mid_run_joins_without_a_new_request(self):
+        import shlex
+        marker = self.root / 'online'
+        self.simulate_ssh(f'test -f {shlex.quote(str(marker))} || exit 255')
+        (self.root / 'script.py').write_text('from pathlib import Path\nimport sys, time\n'
+                                             'time.sleep(1)\nPath("result.txt").write_text(sys.argv[1])\n')
+        self.job = {'shared': ['script.py'], 'restart_safe': True, 'jobs': [
+            {'id': f'shard-{index}', 'argv': ['python3', 'script.py', f'shard-{index}'],
+             'outputs': ['result.txt'], 'local_seconds': 1, 'timeout_seconds': 60}
+            for index in range(10)]}
+        online = subprocess.Popen(['/bin/sh', '-c', f'sleep 1; : > {shlex.quote(str(marker))}'])
+        self.addCleanup(online.wait)
+        result, directory = self.run_job('--allow-cloud')
+        report = json.loads(result.stdout)
+        self.assertIn('demo', {job['host'] for job in report['jobs']})
+        self.assertIn('demo', (directory / '.notice').read_text())
+        for index in range(10):
+            self.assertEqual((directory / f'shard-{index}/result.txt').read_text(), f'shard-{index}')
+
+    def test_a_worker_that_drops_before_its_first_shard_reports_and_finishes_elsewhere(self):
+        self.simulate_ssh('case "$command" in *mktemp*|*"tar -xf"*|*"mkdir -p"*) exit 255;; esac')
+        (self.root / 'script.py').write_text('from pathlib import Path\nimport sys, time\n'
+                                             'time.sleep(.5)\nPath("result.txt").write_text("done " + sys.argv[1])\n')
+        self.job = {'shared': ['script.py'], 'restart_safe': True, 'jobs': [
+            {'id': f'shard-{index}', 'argv': ['python3', 'script.py', f'shard-{index}'],
+             'outputs': ['result.txt'], 'local_seconds': 30, 'timeout_seconds': 60}
+            for index in range(4)]}
+        result, directory = self.run_job('--allow-cloud')
+        report = json.loads(result.stdout)
+        self.assertEqual({job['host'] for job in report['jobs']}, {'local'})
+        self.assertIn('断开', (directory / '.notice').read_text())
+        self.assertIn('demo', report['notice'])
+        self.assertEqual(report['switch']['failures'][0]['failure_kind'], 'ssh_unavailable')
+        for index in range(4):
+            self.assertEqual((directory / f'shard-{index}/result.txt').read_text(), f'done shard-{index}')
+
+    def test_workers_offline_for_the_whole_run_finish_locally_and_report_it(self):
+        self.simulate_ssh('exit 255')
+        (self.root / 'script.py').write_text('from pathlib import Path\nimport sys, time\n'
+                                             'time.sleep(1)\nPath("result.txt").write_text("done " + sys.argv[1])\n')
+        self.job.update(restart_safe=True)
+        self.job['jobs'][0].update(local_seconds=1)
+        result, directory = self.run_job('--allow-cloud', '--first-check')
+        report = json.loads(result.stdout)
+        self.assertEqual(report['jobs'][0]['host'], 'local')
+        self.assertIn('demo', report['notice'])
+        self.assertEqual((directory / 'a/result.txt').read_text(), 'done a')
 
     def test_exit_failure_is_reported(self):
         self.job['jobs'][0].update(argv=['python3', '-c', 'raise SystemExit(9)'], outputs=[])

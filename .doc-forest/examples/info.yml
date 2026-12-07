@@ -1,7 +1,9 @@
 schema_version: "1.0"
-purpose: "演示安装后可按实际环境修改的配置格式"
-contents_summary: "标准输入输出 MCP 入口、算力配置和环境准备配方"
+purpose: "演示安装后可按实际环境修改的配置格式与新任务骨架"
+contents_summary: "标准输入输出 MCP 入口、算力配置、环境准备配方与分片任务样例"
 files:
+  - name: "job.example.py"
+    purpose: "展示新任务的后端分发、编译、校准、清单与结果收集"
   - name: "mcp.example.json"
     purpose: "展示 MCP 客户端的命令、工作区与服务参数"
   - name: "profile.example.json"

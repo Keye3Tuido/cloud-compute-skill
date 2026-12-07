@@ -194,6 +194,8 @@ python3 ./cloud_compute.py run job.json --allow-cloud
 
 只有分片可安全重复执行、写入仅限分片工作目录、子进程留在同一进程组时，才声明 `"restart_safe": true`。`run --allow-cloud` 或获准的 `compute_submit` 会先启动本机执行，同时评估云端。预估云端能提前交付并达到收益门槛时，才尝试在云端执行尚未完成的分片。本机继续计算，先成功交付完整产物的一边生效，另一边随即取消。远端探测、尝试和清理可以在本机完成后结束。提交返回的 `plan` 是起始路线，最终报告记录每片实际运行位置及云端尝试。明显轻量的任务直接运行脚本可省掉调用和准备工作目录的开销。
 
+声明 `restart_safe` 的任务在本机执行期间继续检查配置过的主机。开局不可达或没有空闲槽位的主机按剩余工作量每 2 到 30 秒重探一次：先只测连通性，恢复后再读取容量；新上线的主机自动加入同一工作队列，后续分片按实测速度分配，不需要重新提交或用户提醒。可用性变化写入运行目录的 `.notice` 和汇总的 `notice`，主机上线、离线或全部离线各报告一次；全部离线且本机有可行路线时任务照常在本机完成。已加入的主机在中途断开时同样写入提示，它持有的分片退回队列，由其他通道接着执行。预测本机已足够快的短任务不做这次探测。
+
 选路报告的 `planning_seconds` 记录规划耗时。比较云端收益时也计入已花费的远端探测时间 `remote_probe_seconds`。运行结果的 `total_seconds` 包含该次运行的规划、执行和回收，独立运行的远端清理除外。对比策略时，如果先单独生成计划或通过 MCP 提交，还要把对应请求及等待结果的时间计入端到端实测。
 
 有可行本机方案时，探测最多使用预计提速空间，且不超过本机估时的四分之一。MCP 的规划、提交和执行可复用同一清单及配置下 5 秒内的完整硬件观测。执行时重新计算可用槽位和预留，并在建立远端工作目录的同一次连接内复核当前容量。容量下降到不足时，在上传前改选路线。
@@ -215,6 +217,32 @@ python3 ./cloud_compute.py run job.json --allow-cloud
 脚本按 `CLOUD_COMPUTE_BACKEND` 选择实现。CPU 路径用 `CLOUD_COMPUTE_CPU_THREADS` 设置线程池或进程池的上限，并在清单的 `resources.cpu_cores` 声明每片核数。CUDA 路径读取 `CLOUD_COMPUTE_CUDA_DEVICE` 选择当前进程可见的设备，运行实际计算并核对结果。成功后将 `cpu` 或 `cuda` 写到 `CLOUD_COMPUTE_BACKEND_REPORT` 指定的文件。远端 CUDA 分片和 `hosts inspect` 在 `PATH` 找不到 `nvcc` 时，会把 `/usr/local/cuda/bin`、`/usr/local/cuda-*/bin` 或 `/opt/cuda/bin` 中第一个装有 `nvcc` 的目录追加到 `PATH`，并设置 `CUDA_HOME`，脚本可直接调用 `nvcc`。执行器检查报告与调度一致。用同一输入比较两个后端的产物。仅支持 CUDA 的现有脚本仍可声明 `"requires": ["cuda"]`。
 
 自动后端清单中，`local_seconds` 和 `worker_seconds` 分别填写 CPU 的本机与远端分片估时，`cuda_local_seconds` 和 `cuda_worker_seconds` 对应 CUDA 路径。每台远端机器的实测分片时间覆盖通用算力比。缺少 CUDA 本机估时时，CPU 本机时间只用于临时选路参考，报告标记 `cuda_local_reference_provisional`。
+
+### 端到端样例
+
+新建任务时从 `examples/job.example.py` 复制一份，改名后替换其中的 `CPU_SOURCE`、`CUDA_SOURCE` 和 `REFERENCE`，目录结构和命令沿用。源码仓库中位于 `examples/`，安装包把它放在 Skill 根目录的 `job.example.py`。样例是一个可运行的分片求和任务：
+
+```sh
+cp ~/.agents/skills/cloud-compute-skill/job.example.py ./job.py
+python3 job.py manifest --cpu-seconds 0.2 --cuda-seconds 0.01
+python3 cloud_compute.py run job.json --allow-cloud
+python3 job.py collect .cloud-compute-results/run-XXXX
+```
+
+`manifest` 生成带 `calibration` 的清单；`shard` 是清单里的执行入口，按 `CLOUD_COMPUTE_BACKEND` 选择实现、先与 Python 结果核对、只写声明的输出并上报实际后端；`calibrate` 是 `calibration.argv` 指向的样本，由服务计时，标准输出不参与判断；`collect` 读取调度器保存的 `.status/<id>.json` 再合并产物。
+
+脚本必须遵守的契约：
+
+| 名称 | 用途 |
+| --- | --- |
+| `CLOUD_COMPUTE_BACKEND` | 执行后端：`cpu`、`cuda` 或 `metal` |
+| `CLOUD_COMPUTE_BACKEND_REPORT` | 写入实际运行的后端；`backend: auto` 时执行器据此核对选路 |
+| `CLOUD_COMPUTE_CPU_THREADS` | CPU 实现的线程上限，与 `resources.cpu_cores` 对应 |
+| `CLOUD_COMPUTE_CUDA_DEVICE` | CUDA 实现的可见设备序号 |
+
+每次运行在 `.cloud-compute-results/run-*` 下保存 `summary.json`、`.status/<id>.json` 和各分片目录。`.status/<id>.json` 的字段是 `id`、`host`、`exit_code`、`backend_requested`、`command_seconds`、`outputs`、`state`、`backend_reported`、`elapsed_seconds`；`state` 为 `succeeded` 时才交付该分片的 `outputs`。分片目录 `<run>/<id>/` 只包含声明的输出，读取器应校验 `backend_reported` 与产物记录的后端一致。
+
+需要 Metal 时在同一份样例上增加 `metal` 分支：用 `c++ -O3 -std=c++17 -fobjc-arc bridge.mm -framework Metal -framework Foundation` 编译桥接程序，由它读取 `.metal` 源文件、用 `newLibraryWithSource` 编译内核并调用，再把 `metal` 加入 `gpu_backends`。Metal 只作为本机通道，不派给远端。
 
 ## 声明任务依赖和中间产物
 

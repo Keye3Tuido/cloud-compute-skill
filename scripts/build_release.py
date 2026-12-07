@@ -14,6 +14,7 @@ FILES = (
     'runtime/cloud_compute.py', 'runtime/host_admin.py', 'runtime/host_probe.py', 'runtime/mcp_server.py',
     'runtime/host_dashboard.py', 'runtime/host_dashboard.html', 'runtime/host_dashboard.css', 'runtime/host_dashboard.js',
     'examples/mcp.example.json', 'examples/profile.example.json', 'examples/setup.example.json',
+    'examples/job.example.py',
 )
 
 
