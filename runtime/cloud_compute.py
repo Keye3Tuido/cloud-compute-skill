@@ -23,7 +23,7 @@ import sys
 import tarfile
 import tempfile
 import time
-from threading import Event, Lock, Thread, Timer
+from threading import Condition, Event, Lock, Thread, Timer
 from uuid import uuid4
 
 if __package__:
@@ -38,10 +38,10 @@ SSH = ['ssh', '-T', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes',
 LOCAL = {'ssh': 'local', 'speedup': 1, 'price_per_hour': 0}
 SSH_PROBE_TIMEOUT_SECONDS = 15
 PROBE_MAX_AGE_SECONDS = 5
-LOCAL_RECHECK_FACTOR = 2  # Re-plan each time running local shards take this many times longer than assumed.
-LOCAL_RECHECK_LIMIT = 4
+LOCAL_RECHECK_FACTOR = 2  # Look at workers once running local shards take this many times longer than assumed.
 STALE_PENDING_SECONDS = 60
-LOCAL_REDECIDE_SECONDS = .5  # Decision interval once GPU speeds are measured.
+LOCAL_REDECIDE_SECONDS = .5  # How often idle lanes and waiting workers look at the shared pool again.
+SPECULATE_MARGIN_SECONDS = 1  # A second copy of a running shard must finish at least this much sooner.
 FASTEST_MAX_STATES = 4096
 FASTEST_MAX_SHARDS = 32
 NETWORK_SAMPLE_BYTES = 256 * 1024
@@ -1931,6 +1931,170 @@ def run_shard(host, root, shared, shard, mode, remote, local, results, reservati
     return status
 
 
+class WorkPool:
+    """Shared queue for a restart-safe run.
+
+    A group is one machine and backend: local CPU, local Metal or one SSH worker. Its lanes are
+    (group, index) pairs, one per slot. Every lane claims unstarted shards, longest first, unless the
+    measured groups would clear the remaining queue before this lane could finish the shard. A group
+    whose speed is not yet measured holds one shard at a time, so a slow or broken worker cannot take
+    many, and its estimate never makes another group hold back. When nothing is unstarted, an idle
+    lane starts another copy of a running shard if it would finish it clearly sooner. The first copy
+    to finish wins and the caller cancels the rest. A failed copy excludes its group from that shard.
+    """
+
+    def __init__(self, shards):
+        self.condition = Condition()
+        self.unstarted = [shard['id'] for shard in sorted(shards, key=lambda item: -item['local_seconds'])]
+        self.copies = {shard['id']: {} for shard in shards}  # Shard -> lane -> (started, expected seconds).
+        self.done, self.failed = set(), set()
+        self.excluded = {shard['id']: set() for shard in shards}
+        self.groups = {}
+        self.closed = False
+
+    def register(self, group, slots, duration, measured):
+        """`duration(id)` is the group's expected seconds for a shard, or None when it cannot run it."""
+        with self.condition:
+            self.groups[group] = {'slots': slots, 'duration': duration, 'measured': measured, 'active': True}
+            self.condition.notify_all()
+
+    def mark_measured(self, group):
+        with self.condition:
+            self.groups[group]['measured'] = True
+            self.condition.notify_all()
+
+    def finished(self):
+        with self.condition:
+            return self._finished()
+
+    def measured(self, group):
+        with self.condition:
+            return self.groups[group]['measured']
+
+    def retire(self, group):
+        with self.condition:
+            self.groups[group]['active'] = False
+            self._close_failed()
+            self.condition.notify_all()
+
+    def _runnable(self, group, name):
+        info = self.groups.get(group)
+        return bool(info and info['active'] and group not in self.excluded[name]
+                    and info['duration'](name) is not None)
+
+    def _close_failed(self):
+        """Shards no active group can run any more are finished, successful or not."""
+        for name, copies in self.copies.items():
+            if copies or name in self.done or name in self.failed:
+                continue
+            if not any(self._runnable(group, name) for group in self.groups):
+                self.failed.add(name)
+                if name in self.unstarted:
+                    self.unstarted.remove(name)
+
+    def fail(self, group, message=None):
+        """A group that cannot stage work hands every shard it holds back to the queue."""
+        with self.condition:
+            self.groups[group]['active'] = False
+            for name, copies in self.copies.items():
+                for lane in [lane for lane in copies if lane[0] == group]:
+                    copies.pop(lane)
+                self.excluded[name].add(group)
+                if not copies[name] and name not in self.done and name not in self.failed \
+                        and name not in self.unstarted:
+                    self.unstarted.insert(0, name)
+            self._close_failed()
+            self.condition.notify_all()
+
+    def close(self):
+        with self.condition:
+            self.closed = True
+            self.condition.notify_all()
+
+    def _finished(self):
+        return self.closed or all(name in self.done or (name in self.failed and not copies)
+                                  for name, copies in self.copies.items())
+
+    @staticmethod
+    def predicted_finish(started, expected, now):
+        elapsed = now - started
+        # A copy already past its expected time is assumed to need at least as long again.
+        return started + (expected if elapsed <= expected else 2 * elapsed)
+
+    def _others_clear_first(self, group, name, expected, queued):
+        """True when measured groups with a free lane would clear the rest of the queue before this lane could."""
+        rate = 0
+        for other, info in self.groups.items():
+            if other == group or not info['active'] or not info['measured'] or other in self.excluded[name]:
+                continue
+            busy = sum(1 for copies in self.copies.values() for lane in copies if lane[0] == other)
+            if busy >= info['slots']:
+                continue  # Every lane there is busy; it cannot take this shard either.
+            seconds = info['duration'](name)
+            if seconds:
+                rate += (info['slots'] - busy) / seconds
+        return rate > 0 and queued / rate < expected
+
+    def claim(self, lane):
+        """Return (shard id or None, whether this lane should stop, whether the copy is a backup)."""
+        group = lane[0]
+        with self.condition:
+            if self._finished():
+                return None, True, False
+            info = self.groups.get(group)
+            if info is None or not info['active']:
+                return None, True, False
+            holding = any(holder[0] == group for copies in self.copies.values() for holder in copies)
+            if not info['measured'] and holding:
+                return None, False, False
+            duration = info['duration']
+            now = time.monotonic()
+            runnable = [(name, duration(name)) for name in self.unstarted if group not in self.excluded[name]]
+            runnable = [(name, seconds) for name, seconds in runnable if seconds is not None]
+            for name, seconds in runnable:
+                # A shard no one is running must start somewhere, even when faster lanes would clear it soon.
+                if not self.copies[name] or not self._others_clear_first(group, name, seconds, len(runnable)):
+                    self.unstarted.remove(name)
+                    self.copies[name][lane] = (now, seconds)
+                    return name, False, False
+            best = None
+            for name, copies in self.copies.items():
+                # One copy per group: copies on one machine would compete for it.
+                if (not copies or name in self.done or name in self.failed or group in self.excluded[name]
+                        or any(holder[0] == group for holder in copies)):
+                    continue
+                seconds = duration(name)
+                if seconds is None:
+                    continue
+                current = min(self.predicted_finish(started, value, now) for started, value in copies.values())
+                gain = current - (now + seconds)
+                if gain > SPECULATE_MARGIN_SECONDS and (best is None or gain > best[0]):
+                    best = (gain, name, seconds)
+            if best is None:
+                return None, False, False
+            _, name, seconds = best
+            self.copies[name][lane] = (now, seconds)
+            return name, False, True
+
+    def finish(self, lane, name, state, *, final=False):
+        with self.condition:
+            self.copies[name].pop(lane, None)
+            if state == 'succeeded':
+                self.done.add(name)
+            elif state != 'canceled':  # A canceled copy lost to a winner.
+                self.excluded[name].add(lane[0])
+                if final or (not self.copies[name] and name not in self.done and name not in self.failed
+                             and name not in self.unstarted):
+                    if not self.copies[name]:
+                        self.unstarted.insert(0, name)
+            self._close_failed()
+            self.condition.notify_all()
+
+    def wait(self, seconds):
+        with self.condition:
+            self.condition.wait(seconds)
+
+
 class RollingDispatch:
     """Keep planned queues and let idle lanes steal profitable work from their tails."""
 
@@ -2054,339 +2218,283 @@ def execute_shards(root, job, selected, results, report, policy, sample_worker, 
     trial_aliases = planning.get('trial_aliases', ())
     cpu_fallback = planning.get('cpu_fallback')
     probe_hosts_for_trial = [host for host in hosts if host['ssh'] in trial_aliases]
-    stop_probe, first_dispatched = Event(), Event()
+    stop_probe = Event()
     trial_lock = Lock()
-    trial_started, trial_winners, local_failures = {}, {}, {}
+    trial_winners, trial_done, local_failures = {}, {}, {}
+    remote_failures, canceled, group_shards = [], set(), Counter()
     # A declared Metal path races the local CPU lanes on the same machine. It needs no transfer, so it
     # starts at once; whichever copy of a shard finishes first is kept and the other is canceled.
     metal_race = bool(job.get('backend') == 'auto' and 'metal' in job.get('gpu_backends', ())
                       and job.get('restart_safe') and sample_worker is None and selected['mode'] == 'local'
                       and host_probe.metal_available()
                       and any(shard.get('backend') != 'cpu' for shard in job['jobs']))
-    trial_done = ({shard['id']: Event() for shard in job['jobs']}
-                  if probe_hosts_for_trial or metal_race else {})
-    remote_failures = []
-    switch = {}
-
-    def finish_attempt(status, staging, speculative):
-        name = status['id']
-        with trial_lock:
-            if status['state'] == 'succeeded' and name not in trial_winners:
-                if 'outputs' in status:
-                    target = results / name
-                    Path(status['outputs']).replace(target)
-                    status['outputs'] = str(target)
-                trial_winners[name] = save_status(status)
-                trial_done[name].set()
-                if len(trial_winners) == len(trial_done):
-                    stop_probe.set()
-            elif status['state'] not in ('succeeded', 'canceled'):
-                if speculative:
-                    remote_failures.append(status)
-                else:
-                    local_failures[name] = status
-        shutil.rmtree(staging / name, ignore_errors=True)
-
+    by_id = {shard['id']: shard for shard in job['jobs']}
+    trial_done.update((shard['id'], Event()) for shard in job['jobs'])
+    switch, pool, metrics, inspection = {}, None, {'overrun': 1.0, 'remote': False}, None
     sample_aliases = set(planning.get('calibrate_workers', ()))
+    declared = {shard['id']: shard['local_seconds'] for shard in job['jobs']}
 
     def calibrated_for(host, shards):
         name = host['ssh']
         return name not in sample_aliases or all(name in shard['worker_seconds'] for shard in shards)
+    cpu_threads = max(1, int(job['resources']['cpu_cores']))
 
-    declared = {shard['id']: shard['local_seconds'] for shard in job['jobs']}
+    startup_floor = min(((host.get('setup_seconds') or 0) + (host.get('transfer_seconds') or 0)
+                         for host in probe_hosts_for_trial), default=0)
+
+    def local_running():
+        """Elapsed and declared time of the local copies still running."""
+        found = []
+        with pool.condition:
+            now = time.monotonic()
+            for name, copies in pool.copies.items():
+                declared = by_id[name]['local_seconds']
+                for (group, _), (began, _) in copies.items():
+                    if group == 'local' and declared:
+                        found.append((now - began, declared))
+        return found
 
     def local_overrun():
         """Largest ratio of observed to declared local time, at least 1."""
-        now = time.monotonic()
-        ratios = [1.0]
-        for name, began in list(trial_started.items()):
-            expected = declared.get(name)
-            if not expected:
-                continue
-            winner = trial_winners.get(name)
-            if winner is not None:
-                if winner['host'] == 'local' and winner.get('command_seconds'):
-                    ratios.append(winner['command_seconds'] / expected)
-            elif not trial_done[name].is_set():
-                ratios.append((now - began) / expected)
-        return max(ratios)
-
-    startup_floor = min((host['setup_seconds'] + host['transfer_seconds'] for host in probe_hosts_for_trial),
-                        default=0)
+        return max([1.0] + [elapsed / declared for elapsed, declared in local_running()])
 
     def worth_rechecking(factor):
-        now = time.monotonic()
-        running = [now - began for name, began in list(trial_started.items()) if not trial_done[name].is_set()]
-        return local_overrun() >= factor and max(running, default=0) >= startup_floor
+        """A local shard ran past its declared time by `factor`, and the work still ahead is worth a worker's start."""
+        running = local_running()
+        if not running or local_overrun() < factor:
+            return False
+        elapsed = max(item for item, _ in running)
+        if elapsed < startup_floor:
+            return False
+        # Work left locally, measured at the observed overrun. A last short shard is not worth a probe.
+        pending = sum(by_id[name]['local_seconds'] for name in by_id if name not in trial_winners)
+        return local_overrun() * pending - elapsed >= startup_floor
 
-    def local_remaining(shard, scale, now):
-        elapsed = now - trial_started.get(shard['id'], now)
-        estimate = max(0, shard['local_seconds'] * scale - elapsed)
-        if elapsed > shard['local_seconds']:
-            # A shard already past its declared time is assumed to need at least as long again.
-            estimate = max(estimate, elapsed)
-        return estimate
-
-    def rescaled(shard, scale):
-        if scale <= 1:
-            return shard
-        # A shard larger than declared is assumed larger on every worker, so fixed overheads shrink in relation.
-        return {**shard, 'local_seconds': shard['local_seconds'] * scale,
-                'worker_seconds': {alias: seconds * scale for alias, seconds in shard.get('worker_seconds', {}).items()}}
-
-    measurements = []  # Threads measuring GPUs; joined before the assessment returns.
-
-    def measure_cuda(inspection):
-        """Start one real pending shard on each unmeasured GPU while the local run continues.
-
-        Each GPU is measured on its own thread and its time is used as soon as it lands, so one
-        stalled GPU does not hold back the others. A measured shard that finishes first is
-        delivered like any race winner. Returns the CUDA job and a state the decision loop reads.
-        """
-        template = planning['cuda_measure']['job']
-        by_id = {shard['id']: shard for shard in template['jobs']}
-        cpu_seconds = {shard['id']: shard['local_seconds'] for shard in job['jobs']}
-        # Pruning needs the admission lock; each reservation below rechecks capacity under it.
-        hosts = [host for host in available_workers(probe_hosts_for_trial, inspection, template)
-                 if still_enabled(host['ssh']) and host['ssh'] in planning['cuda_measure']['hosts']]
+    def save_result(status, staging):
+        """Publish a finished copy; return whether it won its shard."""
+        name = status['id']
         with trial_lock:
-            pending = [shard for shard in job['jobs'] if shard['id'] not in trial_winners]
-        # Measure on the shards local lanes reach last, so a GPU win saves the most local time.
-        picks = list(reversed(pending))[:len(hosts)]
-        if stop_probe.is_set() or not picks:
-            return None, None
-        state = {'running': len(picks), 'measuring': {shard['id'] for shard in picks}, 'rates': None}
-        rates = {}
-        state['rates'] = rates
-        report['cuda_measurement'] = {'hosts': [host['ssh'] for host in hosts[:len(picks)]],
-                                      'seconds_per_local_second': rates}
+            if name in trial_winners:
+                return False
+            if 'outputs' in status:
+                target = results / name
+                Path(status['outputs']).replace(target)
+                status['outputs'] = str(target)
+            trial_winners[name] = save_status(status)
+            trial_done[name].set()
+            return True
 
-        def measure(host, shard):
-            try:
-                lane = {'host': host, 'jobs': [by_id[shard['id']]]}
-                route = {'mode': 'remote', 'transfer': 'rolling', 'dispatch': 'fixed', 'estimated_seconds': 0,
-                         'estimated_cost': 0, 'within_timeouts': True, 'lanes': [lane]}
-                # Hold this GPU only while measuring, so later decisions see it as free.
-                with ExitStack() as hold:
-                    while True:
-                        with try_admission() as admitted:
-                            if admitted:
-                                reserve(route, hold)
-                                break
-                        if stop_probe.wait(LOCAL_REDECIDE_SECONDS):
-                            return
-                    outcomes, _ = execute_round({**template, 'jobs': [lane['jobs'][0]]}, route,
-                                                trial=True, speculative=True)
-                for finished, errors, _ in outcomes:
-                    remote_failures.extend(error for error in errors if 'id' not in error)
-                    for status in finished:
-                        local_seconds = cpu_seconds[status['id']]
-                        if status['state'] == 'succeeded' and status.get('command_seconds') and local_seconds > 0:
-                            ratio = status['command_seconds'] / local_seconds
-                            with trial_lock:
-                                rates[host['ssh']] = round(ratio, 4)
-                                for item in template['jobs']:
-                                    item['worker_seconds'] = {**item['worker_seconds'],
-                                                              host['ssh']: ratio * cpu_seconds[item['id']]}
-            except EXECUTION_ERRORS as error:
-                log(f'[{host["ssh"]}] CUDA measurement ended: {type(error).__name__}')
-            finally:
-                with trial_lock:
-                    state['running'] -= 1
-                    state['measuring'].discard(shard['id'])
-
-        for host, shard in zip(hosts, picks):
-            worker = Thread(target=measure, args=(host, shard), daemon=True)
-            measurements.append(worker)
-            worker.start()
-        return template, state
-
-    def race_local_gpu():
+    def record_failure(status):
         with trial_lock:
-            # Start from the end of the queue, where local CPU lanes arrive last.
-            order = [shard for shard in reversed(job['jobs'])
-                     if shard['id'] not in trial_winners and shard.get('backend') != 'cpu']
-        if not order:
-            return
-        lane = {'host': {**local, 'slots': 1}, 'jobs': order, 'backend': 'metal'}
-        route = {'mode': 'local', 'transfer': 'none', 'dispatch': 'fixed', 'estimated_seconds': 0,
-                 'estimated_cost': 0, 'within_timeouts': True, 'lanes': [lane]}
-        try:
-            execute_round({**job, 'jobs': order}, route, trial=True, speculative=True)
-        except EXECUTION_ERRORS as error:
-            log(f'Local Metal race ended: {type(error).__name__}')
+            if status['host'] == 'local':
+                local_failures[status['id']] = status
+            else:
+                remote_failures.append(status)
 
-    def assess_trial():
-        try:
-            assess_routes()
-        finally:
-            for worker in measurements:
-                worker.join()
+    def learn(group, host, status, shard, template):
+        """Turn one real result into this group's measured speed, so later copies are estimated, not guessed."""
+        with trial_lock:
+            if pool.measured(group):
+                return
+            seconds, declared = status.get('command_seconds'), shard['local_seconds']
+            if not seconds or declared <= 0:
+                return
+            name, ratio = host['ssh'], seconds / declared
+            if template is not None:
+                measurement = report.setdefault('cuda_measurement', {'hosts': [], 'seconds_per_local_second': {}})
+                measurement['seconds_per_local_second'][name] = round(ratio, 4)
+                if name not in measurement['hosts']:
+                    measurement['hosts'].append(name)
+                for item in template['jobs']:
+                    item['worker_seconds'] = {**item['worker_seconds'],
+                                              name: ratio * item['local_seconds']}
+            for item in job['jobs']:
+                item['worker_seconds'] = {**item['worker_seconds'],
+                                          name: ratio * item['local_seconds']}
+            pool.mark_measured(group)
 
-    def assess_routes():
-        nonlocal budget
-        first_dispatched.wait()
+    def pool_lanes(group, host, slots, backend=None, cuda=False):
+        """Run every slot of one group against the shared queue until the queue has nothing left for it."""
+        template = (planning.get('cuda_measure') or {}).get('job') if cuda else None
+        held, local_root, retain = {}, None, Event()
+        connection = {'remote': None, 'ready': False, 'failed': False}
+        connect_lock = Lock()
+
+        def workspace():
+            """Reserve and stage this worker only once a lane really has a shard for it."""
+            with connect_lock:
+                if connection['ready'] or connection['failed']:
+                    return connection['remote']
+                route = {'lanes': [{'host': host} for _ in range(slots)]}
+                while True:
+                    with try_admission() as admitted:
+                        if admitted:
+                            reserve(route, race_stack)
+                            break
+                    if stop_probe.wait(LOCAL_REDECIDE_SECONDS):
+                        connection['failed'] = True
+                        pool.retire(group)
+                        return None
+                held.update((index, lane['reservation']) for index, lane in enumerate(route['lanes']))
+                try:
+                    connection['remote'] = prepare_remote(host, root, job, job['jobs'], 'rolling', stack,
+                                                         retain, cancel=stop_probe)
+                except AttemptCanceled:
+                    connection['failed'] = True
+                    pool.retire(group)
+                    return None
+                except STAGING_ERRORS as error:
+                    stage = error.stage if isinstance(error, StagingFailure) else 'setup'
+                    kind = error.kind if isinstance(error, StagingFailure) else failure_kind(error)
+                    log(f'[{host["ssh"]}] {stage} failed: {error}')
+                    remote_failures.append({'host': host['ssh'], 'stage': stage,
+                                            'failure_kind': kind, 'error': str(error)})
+                    connection['failed'] = True
+                    pool.fail(group, str(error))
+                    return None
+                connection['ready'] = True
+                return connection['remote']
+
+        def run_lane(index):
+            while not stop_probe.is_set():
+                name, stop, _ = pool.claim((group, index))
+                if stop:
+                    return
+                if name is None:
+                    # Nothing this lane may take right now: wait for a finish, a new group or a
+                    # group whose speed estimate changed, then look again.
+                    pool.wait(LOCAL_REDECIDE_SECONDS)
+                    continue
+                shard = by_id[name]
+                remote = connection['remote'] if host['ssh'] == 'local' else workspace()
+                if host['ssh'] != 'local' and remote is None:
+                    pool.finish((group, index), name, 'failed')
+                    return
+                try:
+                    status = run_shard(host, root, job['shared'], shard, 'rolling', remote, local_root, staging,
+                                       held.get(index), cuda=cuda and shard.get('backend') != 'cpu',
+                                       cpu_threads=cpu_threads, gpu_backend=backend, cancel=trial_done[name])
+                except EXECUTION_ERRORS as error:
+                    pool.finish((group, index), name, 'failed')
+                    log(f'[{host["ssh"]}/{name}] ended: {type(error).__name__}')
+                    return
+                if status['state'] == 'succeeded':
+                    if save_result(status, staging):
+                        group_shards[group] += 1
+                    if backend == 'metal':
+                        pool.mark_measured(group)
+                    elif not pool.measured(group):
+                        learn(group, host, status, shard, template if cuda else None)
+                    if status['host'] == 'local' and status.get('command_seconds'):
+                        metrics['overrun'] = max(metrics['overrun'],
+                                                 status['command_seconds'] / shard['local_seconds'])
+                elif status['state'] == 'canceled':
+                    canceled.add(name)
+                else:
+                    record_failure(status)
+                    if backend:
+                        log(f'[{host["ssh"]}/{name}] {backend} attempt failed; retiring that group')
+                        pool.retire(group)
+                pool.finish((group, index), name, status['state'])
+                shutil.rmtree(staging / name, ignore_errors=True)
+                if 'remote_workspace' in status:
+                    retain.set()
+
+        with ExitStack() as stack:
+            staging = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix='.attempt-', dir=results)))
+            if host['ssh'] == 'local':
+                local_root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+            with ThreadPoolExecutor(max_workers=slots) as workers:
+                list(workers.map(run_lane, range(slots)))
+
+    def supervise():
+        """Find workers, measure the ones this run has not used, and keep their slots in the pool."""
+        nonlocal budget, inspection
+        if planning.get('defer_probe'):
+            # The forecast keeps the job local. Look at workers once a local shard overruns.
+            while not worth_rechecking(LOCAL_RECHECK_FACTOR):
+                if stop_probe.wait(.1):
+                    return
+        started = time.monotonic()
+        observation = planning.get('observation')
+        reused = observation_is_fresh(observation) and set(trial_aliases) <= {
+            item['host'] for item in observation['inspection']['machines']}
+        inspection = (deepcopy(observation['inspection']) if reused else
+                      probe_hosts(local, probe_hosts_for_trial, stop=stop_probe,
+                                  local_snapshot=planning.get('local_snapshot'),
+                                  timeout=(SSH_PROBE_TIMEOUT_SECONDS if planning.get('defer_probe')
+                                           else planning.get('probe_timeout')),
+                                  network_job=job if network_affects_plan(job) else None))
         if stop_probe.is_set():
             return
-        if planning.get('defer_probe'):
-            # The forecast keeps the job local. Contact workers only after a local shard overruns
-            # and has run longer than the cheapest worker needs to start, so a switch can still pay off.
-            while not worth_rechecking(LOCAL_RECHECK_FACTOR):
-                if stop_probe.wait(.25):
-                    return
+        report.update(probe=inspection, remote_probe_seconds=round(time.monotonic() - started, 3),
+                      cuda_hosts=cuda_hosts(inspection['machines']))
+        if reused:
+            report['remote_probe_reused'] = True
         try:
-            started = time.monotonic()
-            observation = planning.get('observation')
-            reused = observation_is_fresh(observation) and set(trial_aliases) <= {
-                item['host'] for item in observation['inspection']['machines']}
-            inspection = (deepcopy(observation['inspection']) if reused else
-                          probe_hosts(local, probe_hosts_for_trial, stop=stop_probe,
-                                      local_snapshot=planning.get('local_snapshot'),
-                                      timeout=(SSH_PROBE_TIMEOUT_SECONDS if planning.get('defer_probe')
-                                               else planning.get('probe_timeout')),
-                                      network_job=job if network_affects_plan(job) else None))
-            probe_time = time.monotonic() - started
-            if stop_probe.is_set():
-                return
-            report.update(probe=inspection, remote_probe_seconds=round(probe_time, 3),
-                          cuda_hosts=cuda_hosts(inspection['machines']))
-            if reused:
-                report['remote_probe_reused'] = True
-            try:
-                availability = check_availability(config, first_check=first_check,
-                                                  observations=inspection['machines'], wait=False)
-                if notice := availability['notice']:
-                    if (availability['environment_issues'] and not availability['available']
-                            and not availability['unchecked']):
-                        notice += ' 本次走本机。'
-                    publish_notice(notice)
-            except (OSError, ValueError, TypeError, KeyError):
-                pass
-            if sample_aliases:
-                sample_hosts = [host for host in probe_hosts_for_trial if host['ssh'] in sample_aliases]
-                deadline = started + planning['probe_timeout']
-                samples, budget = calibrate_workers(root, job, sample_hosts, inspection, budget, deadline, stop_probe,
-                                                    still_enabled=still_enabled)
-                report['calibration'] = {'workers': samples}
-                for shard in job['jobs']:
-                    for alias, sample in samples.items():
-                        if sample['state'] == 'measured':
-                            seconds = shard['local_seconds'] * sample['command_seconds'] / job['calibration']['local_seconds']
-                            if math.isfinite(seconds) and seconds > 0:
-                                shard['worker_seconds'].setdefault(alias, seconds)
-            cuda_job, measuring = measure_cuda(inspection) if planning.get('cuda_measure') else (None, None)
-            rechecks = 0
-            gpu_waiting = False
-            while True:
-                with trial_lock, try_admission() as admitted:
-                    # Another process is planning; try again shortly instead of ending the assessment.
-                    if admitted:
-                        if stop_probe.is_set():
-                            return
-                        scale = local_overrun()
-                        pending = [rescaled(shard, scale) for shard in job['jobs'] if shard['id'] not in trial_winners]
-                        if not pending:
-                            return
-                        batch = {**job, 'jobs': pending}
-                        now = time.monotonic()
-                        remaining = max(sum(local_remaining(shard, scale, now)
-                                            for shard in lane['jobs'] if shard['id'] not in trial_winners)
-                                        for lane in selected['lanes'])
-                        available = available_workers(probe_hosts_for_trial, inspection, batch, prune=True)
-                        available = [host for host in available
-                                     if still_enabled(host['ssh']) and calibrated_for(host, pending)]
-                        alternative = plan(batch, selected['lanes'][0]['host'], available, budget, saving, dynamic)[0]
-                        gpu_waiting = False
-                        proven = False
-                        if cuda_job is not None:
-                            # Measured GPU times are real, so they are not scaled by the local overrun.
-                            by_id = {shard['id']: shard for shard in cuda_job['jobs']}
-                            # A shard still being measured is already on a GPU; do not start it on another.
-                            gpu_batch = {**cuda_job, 'jobs': [by_id[shard['id']] for shard in pending
-                                                              if shard['id'] not in measuring['measuring']]}
-                            gpu_hosts = [host for host in available_workers(probe_hosts_for_trial, inspection, gpu_batch,
-                                                                            prune=True)
-                                         if still_enabled(host['ssh']) and all(
-                                             host['ssh'] in shard['worker_seconds'] for shard in gpu_batch['jobs'])]
-                            try:
-                                # Costs are not considered when moving work to measured GPUs.
-                                gpu_route = plan(gpu_batch, selected['lanes'][0]['host'], gpu_hosts, None, saving,
-                                                 dynamic)[0] if gpu_hosts and gpu_batch['jobs'] else None
-                            except NoEligiblePlan:
-                                gpu_route = None
-                            # The cloud hosts' CPU speed is unmeasured and shares those machines with the GPUs.
-                            # Only the measured GPU route may replace the local run, so a guessed CPU route
-                            # cannot use up the single switch.
-                            if gpu_route:
-                                alternative, batch = gpu_route, gpu_batch
-                                # Declared local times are often too low. A local shard still running
-                                # after longer than a measured GPU needs for a whole shard is direct
-                                # evidence the GPU is faster. Local copies keep running, so racing them
-                                # cannot delay the result.
-                                names = {lane['host']['ssh'] for lane in gpu_route['lanes']} - {'local'}
-                                gpu_shard = max((item['worker_seconds'][name] for item in gpu_batch['jobs']
-                                                 for name in names if name in item['worker_seconds']), default=None)
-                                running = [now - began for name, began in trial_started.items()
-                                           if name not in trial_winners and not trial_done[name].is_set()]
-                                # Wait until every GPU has reported, so the switch spreads work over all of them.
-                                proven = bool(gpu_shard is not None and running and max(running) > gpu_shard
-                                              and measuring['running'] == 0)
-                            else:
-                                alternative = {**alternative, 'mode': 'local'}
-                                # Without a usable measured GPU: wait while measurements still run,
-                                # then fall back to the overrun recheck and look at the GPUs again after it.
-                                # Measured GPUs that are only busy free up without a new probe, so keep
-                                # re-deciding; fall back only when no GPU measured successfully.
-                                gpu_waiting = (not gpu_hosts and measuring['running'] == 0
-                                               and not any(still_enabled(name) for name in measuring['rates']))
-                        if alternative['mode'] != 'local' and (
-                                proven or alternative['estimated_seconds'] < remaining * (1 - saving)):
-                            lanes = [lane for lane in alternative['lanes'] if lane['host']['ssh'] != 'local']
-                            mode = 'remote' if len({lane['host']['ssh'] for lane in lanes}) == 1 else 'split'
-                            speculative = {**alternative, 'lanes': lanes, 'mode': mode,
-                                           'dispatch': alternative['dispatch'] if mode == 'split' else 'fixed'}
-                            speculative.pop('optimality', None)
-                            speculative_batch = {**batch, 'jobs': [shard for lane in lanes for shard in lane['jobs']]}
-                            reserve(speculative, race_reservations)
-                            switch.update(selected=public(speculative), local_remaining_seconds=round(remaining, 3),
-                                          backend='cuda' if 'cuda' in batch['requires'] else 'cpu',
-                                          reason='measured_faster' if proven else 'estimate')
-                            if scale > 1:
-                                switch['local_overrun'] = round(scale, 3)
-                            break
-                if not admitted:
-                    if stop_probe.wait(LOCAL_REDECIDE_SECONDS):
-                        return
-                    continue
-                if cuda_job is not None and not gpu_waiting:
-                    # GPU times are measured, so no further probe is needed. Re-decide every half
-                    # second: the moment local shards run past their estimate, the elapsed time
-                    # counts toward what is left, and a faster measured route takes over.
-                    if stop_probe.wait(LOCAL_REDECIDE_SECONDS):
-                        return
-                    continue
-                # Declared local times can be far too low. Re-plan when running local shards overrun them.
-                if rechecks >= LOCAL_RECHECK_LIMIT:
-                    return
-                while not worth_rechecking(scale * LOCAL_RECHECK_FACTOR):
-                    if stop_probe.wait(.25):
-                        return
-                rechecks += 1
-                # The overrun shows the local estimate was too low, so the planned timeout is too.
-                inspection = probe_hosts(local, probe_hosts_for_trial, stop=stop_probe,
-                                         timeout=SSH_PROBE_TIMEOUT_SECONDS,
-                                         network_job=job if network_affects_plan(job) else None)
-                if stop_probe.is_set():
-                    return
-                report['probe'] = inspection
-            outcomes, additional_cost = execute_round(speculative_batch, speculative, trial=True, speculative=True)
-            if budget is not None:
-                budget = max(0, budget - speculative['estimated_cost'] - additional_cost)
-            remote_failures.extend(error for _, errors, _ in outcomes for error in errors if 'id' not in error)
-        except (OSError, ValueError, TypeError, KeyError) as error:
-            log(f'Background compute assessment ended: {type(error).__name__}')
+            availability = check_availability(config, first_check=first_check,
+                                              observations=inspection['machines'], wait=False)
+            if notice := availability['notice']:
+                if (availability['environment_issues'] and not availability['available']
+                        and not availability['unchecked']):
+                    notice += ' 本次走本机。'
+                publish_notice(notice)
+        except (OSError, ValueError, TypeError, KeyError):
+            pass
+        if sample_aliases:
+            sample_hosts = [host for host in probe_hosts_for_trial if host['ssh'] in sample_aliases]
+            samples, budget = calibrate_workers(root, job, sample_hosts, inspection, budget,
+                                                started + planning['probe_timeout'], stop_probe,
+                                                still_enabled=still_enabled)
+            report['calibration'] = {'workers': samples}
+            for shard in job['jobs']:
+                for alias, sample in samples.items():
+                    if sample['state'] == 'measured':
+                        seconds = (shard['local_seconds'] * sample['command_seconds']
+                                   / job['calibration']['local_seconds'])
+                        if math.isfinite(seconds) and seconds > 0:
+                            shard['worker_seconds'].setdefault(alias, seconds)
+        template = (planning.get('cuda_measure') or {}).get('job')
+        device = {True: {shard['id']: shard for shard in template['jobs']} if template else {},
+                  False: by_id}
 
-    def execute_round(batch, route, *, trial=False, speculative=False):
+        def duration_for(host, gpu):
+            view = device[gpu]
+
+            def duration(name):
+                shard = view.get(name)
+                if shard is None:
+                    return None
+                return compute_seconds(host, shard) + overhead(host, shard, 'rolling', max(1, host['slots']))
+            return duration
+
+        registered = set()
+        while not stop_probe.is_set() and not pool.finished():
+            pending = [by_id[name] for name in by_id if name not in trial_winners]
+            if not pending:
+                return
+            probe_job = template or {**job, 'jobs': pending}
+            try:
+                available = available_workers(probe_hosts_for_trial, inspection, probe_job, prune=True)
+            except (OSError, ValueError, TypeError, KeyError):
+                return
+            for host in available:
+                name = host['ssh']
+                if name in registered or not still_enabled(name):
+                    continue
+                gpu = bool(template is not None and 'cuda' in host['tags'])
+                view = device[gpu]
+                slots = max(1, host['slots'])
+                measured = all(name in shard.get('worker_seconds', {}) for shard in view.values())
+                pool.register(name, slots, duration_for(host, gpu), measured)
+                registered.add(name)
+                metrics['remote'] = True
+                log(f'[{name}] pool lane: {slots} slot(s), {"measured" if measured else "unmeasured"}')
+                Thread(target=pool_lanes, args=(name, host, slots, None, gpu), daemon=True).start()
+            metrics['overrun'] = max(metrics['overrun'], local_overrun())
+            stop_probe.wait(LOCAL_REDECIDE_SECONDS)
+
+    def execute_round(batch, route):
         groups = {}
         for index, lane in enumerate(route['lanes']):
             groups.setdefault(lane['host']['ssh'], []).append((index, lane))
@@ -2406,8 +2514,7 @@ def execute_shards(root, job, selected, results, report, policy, sample_worker, 
             removed = Event()
             retain = Event()
             with ExitStack() as stack:
-                staging = (Path(stack.enter_context(tempfile.TemporaryDirectory(prefix='.attempt-', dir=results)))
-                           if trial else results)
+                staging = results
                 try:
                     if name == 'local':
                         local = Path(stack.enter_context(tempfile.TemporaryDirectory()))
@@ -2415,9 +2522,8 @@ def execute_shards(root, job, selected, results, report, policy, sample_worker, 
                     else:
                         local = None
                         log(f'[{name}] staging {len(shards)} job(s)')
-                        options = {'cancel': stop_probe} if speculative else {}
-                        if report.get('remote_probe_reused') and not replans:
-                            options['recheck'] = tuple(lane['reservation'] for lane in lanes)
+                        options = {'recheck': tuple(lane['reservation'] for lane in lanes)} if (
+                            report.get('remote_probe_reused') and not replans) else {}
                         remote = prepare_remote(host, root, batch, batch['jobs'] if rolling else shards,
                                                 route['transfer'], stack, retain, **options)
                 except AttemptCanceled:
@@ -2434,8 +2540,6 @@ def execute_shards(root, job, selected, results, report, policy, sample_worker, 
                     statuses = []
                     fixed = iter(lane['jobs'])
                     while not unavailable.is_set():
-                        if speculative and stop_probe.is_set():
-                            break
                         if not still_enabled(name):
                             removed.set()
                             unavailable.set()
@@ -2443,45 +2547,29 @@ def execute_shards(root, job, selected, results, report, policy, sample_worker, 
                         shard = dispatcher.claim(index) if rolling else next(fixed, None)
                         if shard is None:
                             break
-                        options = {}
-                        if trial:
-                            with trial_lock:
-                                event = trial_done[shard['id']]
-                                if event.is_set():
-                                    continue
-                                if not speculative:
-                                    trial_started[shard['id']] = time.monotonic()
-                            if not speculative:
-                                first_dispatched.set()
-                            options['cancel'] = event
                         status = run_shard(host, root, batch['shared'], shard, route['transfer'],
                                            remote, local, staging, lane.get('reservation'),
                                            cuda='cuda' in batch['requires'] and shard.get('backend') != 'cpu',
-                                           cpu_threads=max(1, int(batch['resources']['cpu_cores'])),
-                                           gpu_backend=lane.get('backend'), **options)
+                                           cpu_threads=cpu_threads,
+                                           gpu_backend=lane.get('backend'))
                         if lane.get('backend') and status['state'] not in ('succeeded', 'canceled'):
                             log(f'[{name}/{shard["id"]}] {lane["backend"]} attempt failed; stopping that lane')
                             break
                         if rolling:
                             dispatcher.observe(index, shard, status)
-                        if trial:
-                            finish_attempt(status, staging, speculative)
-                            if status['state'] == 'canceled':
-                                statuses.append(status)
-                                continue
                         if 'remote_workspace' in status:
                             retain.set()
                         if remote and (status['state'] in ('unknown', 'not_started') or
                                        (status['state'] == 'result_unavailable' and
                                         status['failure_kind'] in ('timeout', 'ssh_unavailable'))):
                             unavailable.set()
-                        if not trial and status['state'] != 'not_started':
+                        if status['state'] != 'not_started':
                             save_status(status)
                         statuses.append(status)
                     return statuses
 
-                with ThreadPoolExecutor(max_workers=len(lanes)) as pool:
-                    statuses = [status for lane in pool.map(run_lane, entries) for status in lane]
+                with ThreadPoolExecutor(max_workers=len(lanes)) as workers:
+                    statuses = [status for lane in workers.map(run_lane, entries) for status in lane]
                 failures = [status for status in statuses if status['state'] == 'not_started' or
                             (unavailable.is_set() and status['state'] in ('unknown', 'result_unavailable'))]
                 if removed.is_set():
@@ -2489,8 +2577,8 @@ def execute_shards(root, job, selected, results, report, policy, sample_worker, 
                 return [status for status in statuses if status['state'] not in ('not_started', 'canceled')], failures, [
                     status['id'] for status in statuses if status['state'] == 'canceled']
 
-        with ThreadPoolExecutor(max_workers=len(groups)) as pool:
-            rounds = [pool.submit(run_group, entries) for entries in groups.values()]
+        with ThreadPoolExecutor(max_workers=len(groups)) as workers:
+            rounds = [workers.submit(run_group, entries) for entries in groups.values()]
             outcomes = [future.result() for future in as_completed(rounds)]
         return outcomes, dispatcher.additional_cost if dispatcher else 0
 
@@ -2498,32 +2586,51 @@ def execute_shards(root, job, selected, results, report, policy, sample_worker, 
     statuses, replans = {}, []
     batch, route = job, selected
     if probe_hosts_for_trial or metal_race:
-        with ExitStack() as race_reservations:
-            racers = [Thread(target=target) for target, wanted in
-                      ((assess_trial, probe_hosts_for_trial), (race_local_gpu, metal_race)) if wanted]
-            for racer in racers:
-                racer.start()
+        pool = WorkPool(job['jobs'])
+        slots = max(1, local.get('slots') or 1)
+
+        def local_duration(name):
+            shard = by_id[name]
+            # Metal on the same machine is far faster than the CPU path, so CPU lanes take only the
+            # shards Metal cannot run while that group is active. If Metal fails, they take over.
+            if metal_race and shard.get('backend') != 'cpu' and pool.groups.get('metal', {}).get('active'):
+                return None
+            return shard['local_seconds']
+
+        def metal_duration(name):
+            return None if by_id[name].get('backend') == 'cpu' else by_id[name]['local_seconds']
+
+        pool.register('local', slots, local_duration, True)
+        if metal_race:
+            pool.register('metal', 1, metal_duration, False)
+            Thread(target=pool_lanes, args=('metal', {**local, 'slots': 1}, 1, 'metal'), daemon=True).start()
+        with ExitStack() as race_stack:
+            supervisor = Thread(target=supervise, daemon=True)
+            supervisor.start()
             try:
-                outcomes, _ = execute_round(batch, route, trial=True)
-            except BaseException:
+                pool_lanes('local', {**local, 'slots': slots}, slots)
+            finally:
                 stop_probe.set()
                 for event in trial_done.values():
                     event.set()
-                raise
-            finally:
-                first_dispatched.set()
-                if not local_failures:
-                    stop_probe.set()
-                for racer in racers:
-                    racer.join()
+                supervisor.join()
         statuses.update(trial_winners)
-        statuses.update((name, save_status(status)) for name, status in local_failures.items() if name not in statuses)
-        if switch:
-            switch['canceled'] = sorted(name for _, _, canceled in outcomes for name in canceled)
-            switch['winners'] = sorted(name for name, status in trial_winners.items() if status['host'] != 'local')
-            if remote_failures:
-                switch['failures'] = remote_failures
-            log('Race: ' + json.dumps(switch, ensure_ascii=False))
+        statuses.update((name, save_status(status)) for name, status in local_failures.items()
+                        if name not in statuses)
+        reason = remote_failures[-1]['error'] if remote_failures else 'No lane delivered this shard'
+        for shard in job['jobs']:
+            if shard['id'] not in statuses:
+                statuses[shard['id']] = save_status({'id': shard['id'], 'host': None, 'exit_code': None,
+                                                     'state': 'not_started', 'error': reason})
+        cuda = any(status.get('backend_reported') == 'cuda' for status in trial_winners.values())
+        switch.update(backend='cuda' if cuda else 'cpu', reason='shared work queue',
+                      winners=sorted(name for name, status in trial_winners.items() if status['host'] != 'local'),
+                      canceled=sorted(canceled), finished=dict(sorted(group_shards.items())))
+        if metrics['overrun'] > 1 and metrics['remote']:
+            switch['local_overrun'] = round(metrics['overrun'], 3)
+        if remote_failures:
+            switch['failures'] = remote_failures
+        log('Pool: ' + json.dumps(switch, ensure_ascii=False))
         reservations.close()
     while len(statuses) < len(job['jobs']):
         failures = []
@@ -2541,7 +2648,8 @@ def execute_shards(root, job, selected, results, report, policy, sample_worker, 
             break
         failed_hosts = {failure['host'] for failure in failures}
         remaining_hosts = [host for host in remaining_hosts if
-                           host['ssh'] not in failed_hosts and still_enabled(host['ssh']) and calibrated_for(host, pending)]
+                           host['ssh'] not in failed_hosts and still_enabled(host['ssh'])
+                           and calibrated_for(host, pending)]
         batch = {**job, 'jobs': pending}
         retry = {'failures': failures, 'jobs': [shard['id'] for shard in pending]}
         replans.append(retry)
@@ -2565,7 +2673,8 @@ def execute_shards(root, job, selected, results, report, policy, sample_worker, 
                     # Keep staged inputs and restore the original CPU timings for pending shards.
                     cpu_shards = {shard['id']: shard for shard in cpu_fallback['jobs']}
                     batch = {**batch, 'requires': cpu_fallback['requires'], 'jobs': [
-                        {**shard, **{key: cpu_shards[shard['id']][key] for key in ('local_seconds', 'worker_seconds')}}
+                        {**shard, **{key: cpu_shards[shard['id']][key]
+                                     for key in ('local_seconds', 'worker_seconds')}}
                         for shard in pending]}
                     route = plan(batch, local_for_job(local, batch)[0], [], budget, saving, dynamic)[0]
                     retry['backend'] = 'cpu'

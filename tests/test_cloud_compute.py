@@ -1522,6 +1522,50 @@ class CloudComputeTests(unittest.TestCase):
             cc.active_reservations('demo')  # Without prune nothing is removed.
             self.assertTrue(fresh.exists())
 
+    def test_every_measured_gpu_shares_the_run(self):
+        # Two GPU workers with different speeds each take shards in the same run: the pool keeps
+        # feeding every measured lane instead of handing the whole queue to the first one.
+        self.job.update(backend='auto', optimize='fastest', restart_safe=True,
+                        jobs=[self.shard(name, 6) for name in 'abcdefgh'])
+        self.profile['local_slots'] = 1
+        fixture = self.profile['hosts'][0]
+        fixture.update(speedup=1, setup_seconds=.1, transfer_seconds=.01, tags=['cuda'], slots=1)
+        self.profile['hosts'] = [fixture, {**fixture, 'ssh': 'fast', 'slots': 1}]
+        report = json.dumps({'os': 'Linux', 'arch': 'x86_64', 'visible_cpus': 8, 'running_jobs': 0,
+                             'memory_available_bytes': 8 << 30, 'cuda_devices': 1,
+                             'gpus': [{'cuda_device_0': True, 'vram_mib': 24000, 'vram_used_mib': 0,
+                                       'utilization_percent': 0}]})
+        (self.root / 'probe.json').write_text(report)
+        self.simulate_ssh('case "$command" in\n'
+                          '  *"capacity-only"*"mktemp"*) cat "%s"; echo; command="workspace=${command##*&& workspace=}";;\n'
+                          '  *"def local_capacity"*) cat "%s"; exit 0;;\n'
+                          'esac\n'
+                          'export TEST_CLOUD=1' % (self.root / 'probe.json', self.root / 'probe.json'))
+        with (self.root / 'script.py').open('a') as script:
+            script.write('import os, time\n'
+                         'if os.environ.get("CLOUD_COMPUTE_BACKEND") == "cuda":\n'
+                         '    time.sleep(1)\n'
+                         'else:\n'
+                         '    time.sleep(6)\n'
+                         'if os.environ.get("CLOUD_COMPUTE_BACKEND_REPORT"):\n'
+                         '    Path(os.environ["CLOUD_COMPUTE_BACKEND_REPORT"]).write_text(os.environ["CLOUD_COMPUTE_BACKEND"])\n')
+        result, directory = self.run_job('--allow-cloud')
+        summary = json.loads(result.stdout)
+        cuda = [job for job in summary['jobs'] if job.get('backend_reported') == 'cuda']
+        self.assertEqual(sorted(job['state'] for job in summary['jobs']), ['succeeded'] * 8)
+        self.assertEqual({job['host'] for job in cuda}, {'demo', 'fast'}, result.stderr[-3000:])
+        # The local lane keeps the one shard it started; every other shard comes from a measured GPU.
+        self.assertGreaterEqual(len(cuda), 6)
+        self.assertLessEqual({'demo', 'fast'}, set(summary['switch']['finished']))
+        self.assertLess(summary['total_seconds'], 8)  # One GPU alone would need 8 s of shard time.
+
+    def test_profile_without_a_local_slot_count_runs_one_lane(self):
+        self.profile.pop('local_slots')
+        result, directory = self.run_job()
+        summary = json.loads(result.stdout)
+        self.assertEqual(summary['jobs'][0]['host'], 'local')
+        self.assertEqual((directory / 'a/result.txt').read_text(), 'done a')
+
     def test_stalled_gpu_measurement_does_not_block_other_gpus(self):
         # Two GPUs: one answers fast, the other's measurement hangs. The fast one must still take over,
         # and the shard stuck on the slow GPU must not be started a second time on the fast one.

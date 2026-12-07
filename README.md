@@ -204,11 +204,11 @@ python3 ./cloud_compute.py run job.json --allow-cloud
 
 可并行的耗时计算应支持多核 CPU。主要计算适合 GPU 时，同时交付 CUDA 实现。选择 `"backend": "auto"` 后，MCP 会探测实际可用设备，按显存、资源和权限筛选路线，再比较 CUDA 和 CPU 的预计交付时间。无可行 CUDA 路线时继续使用 CPU。
 
-清单没有云端 CUDA 实测估时、且声明了 `"restart_safe": true` 时，服务不等测速：本机任务立即启动，同时在每块未测过的 GPU 上各运行一个真实的待处理分片。每块 GPU 测完就用它的耗时估算其余分片，不等其他 GPU。测完后每 0.5 秒重新比较一次：本机剩余时间计入已执行时间，只有速度经过实测的 GPU 路线才能替换本机。实测路线更快时，未完成的分片同时在 GPU 上运行，先完成的结果生效，另一份取消；本机全部完成时评估停止。测速和切换不受 `budget` 限制。测速中的分片不会再派到第二块 GPU。GPU 暂时被其他任务占满时继续等待，空闲后再切换；测速成功过的 GPU 全部停用或都没测出速度时，退回按本机超时复查的流程。
+清单没有云端 CUDA 实测估时、且声明了 `"restart_safe": true` 时，服务不等测速：本机任务立即启动，未测过的机器与本机在同一个工作队列上取片。每台机器按实测或配置的槽位数开通道；未测速的机器同一时间只持有一个分片，脚本返回后按实测耗时替换声明值，再按槽位数并行取片。已测速的机器空闲时先领新分片，队列派完后，空闲且明显更快的一方可以再跑一份正在执行的分片，先完成的结果生效，其余副本取消；失败或无法启动的机器只退出该分片，分片回到队列交给其他机器，全部机器都失败时才记为未启动。GPU 被其他任务占满时该机器暂时没有槽位，空闲后自动加入队列；全程没有一个一次性的切换决定，也没有一次性交换。本机分片超过声明时间只影响其他机器提前接手的判断，不影响已交付的结果。测速和分配不受 `budget` 限制。
 
-本机是 Apple 芯片 Mac、清单在 `gpu_backends` 中列出 `metal` 并声明 `"restart_safe": true` 时，服务在本机 CPU 分片启动的同时，用一条 Metal 通道从队尾依次运行同样的分片，传入 `CLOUD_COMPUTE_BACKEND=metal`。本机 GPU 无需传输，不经测速估算，直接与 CPU 竞速：每个分片先完成的结果生效，另一份取消。Metal 尝试失败一次后该通道停止，CPU 结果照常交付。结果中的 `local_gpu.won` 列出由 Metal 完成的分片，`backend` 为 `mixed`。`gpu_backends` 默认为 `["cuda"]`，未列出 `cuda` 时不会规划云端 CUDA 路线。只在初始路线为本机时启用 Metal 竞速。
+本机是 Apple 芯片 Mac、清单在 `gpu_backends` 中列出 `metal` 并声明 `"restart_safe": true` 时，Metal 作为本机的一条通道加入同一个队列，传入 `CLOUD_COMPUTE_BACKEND=metal`。Metal 能跑的分片在该通道活动期间不再派给本机 CPU 通道，避免同一台机器上用最慢的实现跑分片；Metal 失败一次后该通道停止，这些分片随即交给 CPU 通道，本机结果照常交付。结果中的 `local_gpu.won` 列出由 Metal 完成的分片，`backend` 为 `mixed`。`gpu_backends` 默认为 `["cuda"]`，未列出 `cuda` 时不会规划云端 CUDA 路线。只在初始路线为本机时启用 Metal 通道。
 
-结果中的 `cuda_measurement` 记录参与测速的主机和每秒本机耗时对应的 GPU 耗时，`switch.backend` 记录切换后的后端，路线含 CUDA 分片时 `backend` 为 `mixed`。CUDA 探测结果写入 `cuda_hosts`，可用性通知只报告登记和连接状态。
+结果中的 `cuda_measurement` 记录参与测速的主机和每秒本机耗时对应的 GPU 耗时；`switch.winners` 列出由远端完成的分片，`switch.canceled` 列出被更快的副本取代的副本，`switch.finished` 记录各通道完成的分片数，本机明显超出声明时间时 `switch.local_overrun` 给出实测倍数，`switch.backend` 为 `cuda` 或 `cpu`；路线含 CUDA 分片时 `backend` 为 `mixed`。CUDA 探测结果写入 `cuda_hosts`，可用性通知只报告登记和连接状态。
 
 脚本按 `CLOUD_COMPUTE_BACKEND` 选择实现。CPU 路径用 `CLOUD_COMPUTE_CPU_THREADS` 设置线程池或进程池的上限，并在清单的 `resources.cpu_cores` 声明每片核数。CUDA 路径读取 `CLOUD_COMPUTE_CUDA_DEVICE` 选择当前进程可见的设备，运行实际计算并核对结果。成功后将 `cpu` 或 `cuda` 写到 `CLOUD_COMPUTE_BACKEND_REPORT` 指定的文件。远端 CUDA 分片和 `hosts inspect` 在 `PATH` 找不到 `nvcc` 时，会把 `/usr/local/cuda/bin`、`/usr/local/cuda-*/bin` 或 `/opt/cuda/bin` 中第一个装有 `nvcc` 的目录追加到 `PATH`，并设置 `CUDA_HOME`，脚本可直接调用 `nvcc`。执行器检查报告与调度一致。用同一输入比较两个后端的产物。仅支持 CUDA 的现有脚本仍可声明 `"requires": ["cuda"]`。
 
