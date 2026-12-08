@@ -9,12 +9,14 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import signal
 import stat
 import subprocess
 import sys
 import tempfile
 from threading import Lock, Thread
+import time
 from typing import Any
 from uuid import uuid4
 
@@ -34,6 +36,8 @@ else:
 
 RUNNER = Path(__file__).with_name('cloud_compute.py').resolve()
 JOB_ID = re.compile(r'[0-9a-f]{32}\Z')
+KEEP_RUNS = 50  # Finished runs kept per workspace; older ones are removed after each submission.
+KEEP_DAYS = 7  # Finished runs older than this are removed even below the count limit.
 
 # Both processes hold the run lock so the runner can finish if the supervisor is interrupted.
 SUPERVISOR = '''
@@ -61,7 +65,8 @@ pending.replace(status)
 
 
 def create_server(workspace, config, allow_cloud, allow_probe=False, read_only=False,
-                  allowed_hosts=(), allow_enroll=False, allow_setup=False):
+                  allowed_hosts=(), allow_enroll=False, allow_setup=False, keep_runs=KEEP_RUNS,
+                  keep_days=KEEP_DAYS):
     workspace = workspace.resolve(strict=True)
     if not workspace.is_dir():
         raise ValueError('Workspace must be a directory')
@@ -154,6 +159,39 @@ def create_server(workspace, config, allow_cloud, allow_probe=False, read_only=F
             else:
                 report = None
             return ('failed' if code else 'succeeded'), code, report, summary
+
+    def prune_runs(current):
+        """Remove finished runs beyond the retention limits. Running and recoverable runs are kept."""
+        finished = []
+        try:
+            directories = [path for path in store.iterdir() if JOB_ID.fullmatch(path.name) and path.name != current]
+        except OSError:
+            return
+        for directory in directories:
+            try:
+                if directory.is_symlink() or not (directory / 'run.lock').is_file():
+                    continue
+                if state(directory)[0] == 'running':
+                    continue
+                artifacts = run_artifacts(directory)
+                if artifacts is not None and recovery_files(artifacts):
+                    continue  # Cloud receipts are needed by compute_recover.
+                finished.append((max(path.stat().st_mtime for path in (directory, *directory.iterdir())), directory))
+            except (OSError, ValueError, ToolError):
+                continue
+        finished.sort(reverse=True)
+        cutoff = time.time() - keep_days * 86400
+        for index, (modified, directory) in enumerate(finished):
+            if index < keep_runs and modified >= cutoff:
+                continue
+            try:
+                with (directory / 'submit.lock').open('ab') as submission:
+                    fcntl.flock(submission, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    if state(directory)[0] == 'running':
+                        continue
+                    shutil.rmtree(directory)
+            except (OSError, BlockingIOError):
+                continue
 
     @server.tool(annotations=read_hint, structured_output=True)
     def compute_probe(include_remote: bool = False) -> dict[str, Any]:
@@ -324,6 +362,7 @@ def create_server(workspace, config, allow_cloud, allow_probe=False, read_only=F
                     failed.replace(directory / 'exit_code')
                     raise ToolError(f'submission_start_failed: Check job {job_id} with compute_status.') from error
             Thread(target=child.wait, daemon=True).start()
+            Thread(target=prune_runs, args=(job_id,), daemon=True).start()
             return response
 
     if not read_only:
@@ -455,10 +494,14 @@ def main():
                         help='Permit inspecting this additional SSH alias and include it in the management allowlist')
     parser.add_argument('--allow-enroll', action='store_true', help='Permit adding allowlisted workers to the profile')
     parser.add_argument('--allow-setup', action='store_true', help='Permit running trusted recipes on allowlisted hosts')
+    parser.add_argument('--keep-runs', type=int, default=KEEP_RUNS, help='Finished runs to keep (default %(default)s)')
+    parser.add_argument('--keep-days', type=float, default=KEEP_DAYS,
+                        help='Remove finished runs older than this many days (default %(default)s)')
     args = parser.parse_args()
     config = args.config.resolve() if args.config else None
     server = create_server(args.workspace, config, args.allow_cloud, args.allow_probe, args.read_only,
-                           args.allow_host, args.allow_enroll, args.allow_setup)
+                           args.allow_host, args.allow_enroll, args.allow_setup,
+                           max(0, args.keep_runs), max(0.0, args.keep_days))
     if args.socket:
         serve_socket(server, args.socket)
     else:

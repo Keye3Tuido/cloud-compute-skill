@@ -63,7 +63,7 @@ python3 -m venv "$ENV"
 - **上传与远端执行**。服务启动参数须包含 `--allow-cloud`，调用方还须为本次提交传 `use_cloud=true`。只向主机配置中选出的 SSH 目标传送任务清单声明的文件。远端命令使用 SSH 别名对应的账户和权限。
 - **取回云端结果**。可提交且启用 `--allow-cloud` 的服务提供 `compute_recover`。它用原任务 ID 从仍启用的原主机取回声明的产物和执行状态。`compute_status` 查询本机保存的状态。
 
-任务在 `.cloud-compute-results/mcp/` 保留日志、状态及产物。每次发起 MCP 提交时生成一个新的 UUID，传入其 32 位小写十六进制 `request_id`。该值也是 `job_id`。响应丢失后，可用它直接调用 `compute_status`，或以相同参数和相同 ID 重试。服务复用已有记录，不再启动任务。工作区中的旧任务 ID 仍可查询。共享服务允许当前系统账户上的宿主连接。工作区限制清单和数据的位置，所提交的程序运行权限由系统账户决定。共享服务的远端探测和上传分别由 `install --allow-probe` 和 `install --allow-cloud` 启用。每次上传仍需显式传入 `use_cloud=true`。
+任务在 `.cloud-compute-results/mcp/` 保留日志、状态及产物。每次发起 MCP 提交时生成一个新的 UUID，传入其 32 位小写十六进制 `request_id`。该值也是 `job_id`。响应丢失后，可用它直接调用 `compute_status`，或以相同参数和相同 ID 重试。服务复用已有记录，不再启动任务。每次提交后，服务在后台清理已结束的旧任务：默认保留最近 50 个，并删除 7 天前结束的任务，可用 `--keep-runs` 和 `--keep-days` 调整。正在运行的任务和仍有云端回执、可用 `compute_recover` 取回的任务不会被删除。已删除任务的 ID 无法再查询，需要长期保存的产物请复制到别处。命令行 `run` 写入的 `.cloud-compute-results/run-*` 不在清理范围内。共享服务允许当前系统账户上的宿主连接。工作区限制清单和数据的位置，所提交的程序运行权限由系统账户决定。共享服务的远端探测和上传分别由 `install --allow-probe` 和 `install --allow-cloud` 启用。每次上传仍需显式传入 `use_cloud=true`。
 
 ### MCP 排障
 

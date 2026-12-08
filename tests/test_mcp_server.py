@@ -8,6 +8,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -92,6 +93,44 @@ class McpTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(tail['eof'])
         async with self.connect() as session:
             self.assertEqual((await self.call(session, 'compute_status', job_id=job_id))['state'], 'succeeded')
+
+    async def finish(self, session, job_id):
+        for _ in range(100):
+            status = await self.call(session, 'compute_status', job_id=job_id)
+            if status['state'] != 'running':
+                return status
+            await asyncio.sleep(0.05)
+        self.fail('Run did not finish')
+
+    async def wait_until(self, condition):
+        for _ in range(100):
+            if condition():
+                return
+            await asyncio.sleep(0.05)
+
+    async def test_finished_runs_are_pruned_except_running_and_recoverable_runs(self):
+        store = self.workspace / '.cloud-compute-results' / 'mcp'
+        request = dict(manifest='job.json', jobs=['two'])
+        names = lambda: sorted(path.name for path in store.iterdir())
+        ids = []
+        async with self.connect('--keep-runs', '1') as session:
+            async def submit():
+                ids.append((await self.call(session, 'compute_submit', **request))['job_id'])
+                self.assertEqual((await self.finish(session, ids[-1]))['state'], 'succeeded')
+            await submit()
+            # A cloud receipt keeps the run available to compute_recover, so pruning skips it.
+            artifacts = next((store / ids[0] / 'artifacts').glob('run-*'))
+            (artifacts / '.recovery').mkdir(exist_ok=True)
+            (artifacts / '.recovery' / 'two.json').write_text('{}')
+            for _ in range(3):
+                await submit()
+            await self.wait_until(lambda: not (store / ids[1]).exists())
+            self.assertEqual(names(), sorted([ids[0], ids[2], ids[3]]))
+        async with self.connect('--keep-days', '0') as session:
+            ids.append((await self.call(session, 'compute_submit', **request))['job_id'])
+            await self.finish(session, ids[-1])
+            await self.wait_until(lambda: len(names()) == 2)
+            self.assertEqual(names(), sorted([ids[0], ids[4]]))
 
     async def test_submit_same_worker_steps_in_one_call(self):
         self.manifest.write_text(json.dumps({'jobs': [{'id': 'chain', 'steps': [
