@@ -2,6 +2,12 @@
 
 Cloud Compute Skill 用同一入口在本机、单台云主机或多台主机间安排脚本。执行前比较预计总耗时和费用。共享输入每台主机传一次，独立分片可选择预传全部输入或随分片滚动传输。运行时持续输出日志，每个分片完成后立即取回声明的文件。
 
+## 适用范围
+
+只有任务适合多核 CPU 或 GPU 并行计算，且计算量足够大时，本 Skill 才能提速。
+
+计算量不够大时，不会有明显的加速效果，甚至会拖慢任务进度，因为编写 CUDA 等并行适配需要耗费大量时间。
+
 ## 接入代理
 
 从 [GitHub Releases](https://github.com/Keye3Tuido/cloud-compute-skill/releases/latest) 下载 `cloud-compute-skill.skill`，将其作为 ZIP 解压。以下命令也适用于克隆仓库后的目录。
